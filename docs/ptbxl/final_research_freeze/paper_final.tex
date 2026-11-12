@@ -1,0 +1,356 @@
+\documentclass[conference]{IEEEtran}
+
+% IEEE conference-paper for Overleaf.
+% Requires: references.bib in the same Overleaf project directory.
+
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,backgrounds}
+
+\newcommand{\Enc}{\operatorname{Enc}}
+\newcommand{\Dec}{\operatorname{Dec}}
+\newcommand{\clipg}{\operatorname{clip}}
+\newcommand{\CKKS}{\mathrm{CKKS}}
+
+\begin{document}
+
+\title{Workload-Aware Runtime Scheduling for CKKS-Based Privacy-Preserving Logistic Regression on PTB-XL ECG Data}
+
+\author{\IEEEauthorblockN{Shivam Mishra}
+\IEEEauthorblockA{Department of Computer Science and Engineering\\
+NIT Uttarakhand, Srinagar, India\\
+Email: mishrashivam7465@gmail.com}}
+
+\maketitle
+
+\begin{abstract}
+Homomorphic encryption enables computation on encrypted data, but the computational cost of ciphertext arithmetic remains a practical barrier to privacy-preserving machine learning. This paper investigates workload-aware runtime scheduling for CKKS-assisted logistic-regression training on the PTB-XL electrocardiography dataset. The implementation uses a hospital--cloud partition: the hospital retains the secret key and performs plaintext optimizer updates, while the cloud evaluates the forward pass, polynomial activation, error computation, and gradient dot products over ciphertexts. We study two scheduling choices: the modulus level at which gradient computation begins and whether encrypted feature columns are aligned repeatedly or cached once for reuse. A profile-guided cost model estimates candidate schedule runtimes under memory and numerical-error constraints. In a matched experiment comprising four schedules, three random seeds, and ten epochs per run, the combined Level-2 and cached-alignment configuration achieved a seed-matched mean cumulative speedup of $1.589\pm0.200\times$ over the Level-3 repeated-alignment baseline. The mean validation ROC-AUC was $0.7842\pm0.0041$, and mean validation accuracy was $0.6990\pm0.0029$. The maximum measured absolute gradient error against a matched plaintext reference was $7.28\times10^{-6}$. These results indicate that workload-specific scheduling can reduce measured CKKS training time while preserving the reported validation metrics for the evaluated workload. The implementation decrypts gradients at the trusted hospital before plaintext weight updates; it is therefore CKKS-assisted privacy-preserving training rather than ciphertext-only optimizer training.
+\end{abstract}
+
+\begin{IEEEkeywords}
+CKKS, homomorphic encryption, privacy-preserving machine learning, logistic regression, runtime scheduling.
+\end{IEEEkeywords}
+
+%% ---------------------------------------------------------------
+\section{Introduction}
+%% ---------------------------------------------------------------
+Healthcare data are valuable for predictive modelling, yet direct sharing of patient records across institutional boundaries raises confidentiality and governance concerns. Homomorphic encryption (HE) offers a cryptographic approach in which supported computations can be applied to ciphertexts without first decrypting their contents. The CKKS scheme is designed for approximate arithmetic over real- and complex-valued data and is therefore relevant to machine-learning workloads involving floating-point features and weights \cite{cheon2017ckks,albrecht2018hestandard}.
+
+Logistic regression is a useful starting point for privacy-preserving clinical prediction because its linear predictor and gradient have regular arithmetic structure. Prior work has demonstrated logistic-regression training or inference over encrypted data using approximate HE, polynomial activation approximations, batching, and optimized gradient procedures \cite{kim2018approx,kim2018secure,han2019scale,carpov2020semiparallel,kim2020secure,naresh2025helr,wei2025secure}. More recent studies have considered CKKS-based medical prediction and logistic-regression variants for particular clinical tasks \cite{chen2024breast,naresh2025helr}.
+
+Despite these advances, the cost of CKKS arithmetic depends on ciphertext state. In particular, multiplication and rescaling cost varies with the number of active RNS primes. Feature-packed logistic regression repeatedly computes gradient dot products between an encrypted error vector and encrypted feature columns. The modulus level at which these high-fanout operations begin can therefore affect the total training time. A second cost arises when feature ciphertexts are repeatedly aligned to the modulus level of the error ciphertext, even though the underlying encrypted features remain unchanged across epochs.
+
+This work studies these two scheduling dimensions in a PTB-XL logistic-regression workload. The objective is not to introduce a new cryptographic scheme or a general-purpose FHE compiler. Instead, we evaluate a workload-aware policy that selects among four circuit schedules by combining operation-level latency profiles, the planned epoch horizon, numerical-error constraints, and memory constraints. The specific contributions of this paper are as follows:
+\begin{itemize}
+  \item We implement and evaluate a CKKS-assisted logistic-regression training pipeline on a 48-feature representation of PTB-XL ECG records using SIMD-packed encrypted data.
+  \item We experimentally compare gradient computation entering at Level 3 or Level 2, combined with repeated or cached feature alignment.
+  \item We develop and evaluate a runtime-context-aware cost model and a workload policy for selecting among the four candidate schedules.
+  \item We report matched multi-seed runtime results, validation metrics, and gradient numerical-error measurements, while explicitly documenting the client-side decryption and plaintext optimizer boundary.
+\end{itemize}
+
+%% ---------------------------------------------------------------
+\section{Related Work}
+%% ---------------------------------------------------------------
+The literature most relevant to this work spans two areas: privacy-preserving logistic regression using homomorphic encryption, and compiler and systems research on CKKS scale management and runtime optimization. This section surveys both threads and positions the present contribution relative to each.
+
+\subsection{Homomorphic Logistic Regression}
+The CKKS scheme, introduced by Cheon \emph{et al.}, supports approximate arithmetic and rescaling, which makes it suitable for encrypted numerical workloads \cite{cheon2017ckks}. Early privacy-preserving logistic-regression studies investigated approximate HE, encrypted gradient procedures, and polynomial approximations to the sigmoid function \cite{kim2018approx,kim2018secure}. Han \emph{et al.} demonstrated logistic-regression learning on homomorphically encrypted data at scale and highlighted the computational challenge of training over ciphertexts \cite{han2019scale}. Carpov \emph{et al.} studied semi-parallel logistic regression with FHE for encrypted genomic data, while Kim \emph{et al.} combined HE and differential privacy for horizontally distributed logistic regression \cite{carpov2020semiparallel,kim2020secure}.
+
+More recent work has applied CKKS to medical prediction and explored training efficiency through circuit and optimizer choices. Chen \emph{et al.} proposed a two-party CKKS-based logistic-regression method for breast-cancer prediction, including ciphertext segmentation and reduced multiplication depth \cite{chen2024breast}. Naresh and Reddi presented a CKKS/TenSEAL-based healthcare logistic-regression framework and evaluated polynomial-degree choices \cite{naresh2025helr}. Wei \emph{et al.} investigated a low-degree sigmoid approximation with momentum-based stochastic gradient descent for CKKS logistic regression \cite{wei2025secure}. TenSEAL provides a high-level library for encrypted tensor operations and supports practical integration of HE operations into machine-learning code \cite{benaissa2021tenseal}.
+
+\subsection{CKKS Scale and Runtime Optimization}
+Several compiler and systems projects automate aspects of CKKS scale management and operation scheduling. HECATE uses a performance-aware approach to select scale-management plans over an encrypted program \cite{lee2022hecate}. ELASM extends scale management with explicit error--latency considerations \cite{lee2023elasm}. DaCapo automates bootstrapping placement to reduce latency while respecting the depth and scale constraints of FHE computations \cite{cheon2024dacapo}. Orbit jointly optimizes rescale and bootstrap placement using an integer-linear-programming formulation \cite{zhou2026orbit}. Grafting explores a decoupling of scale factors and modulus representation in RNS-CKKS \cite{cheon2025grafting}. These works establish that CKKS execution planning is an important systems problem; they also mean that the present work should not be interpreted as the first general cost-aware CKKS scheduler.
+
+Hardware and library studies provide complementary context. Cross-platform benchmarking of SEAL and OpenFHE highlights that library choice and execution platform influence measured performance \cite{faneela2025benchmark}. GPU-oriented FHE work, including a 2026 SecureComm contribution on logistic regression, reflects a complementary hardware-acceleration direction \cite{davidson2026gpu}. The contribution here is narrower: for a fixed CKKS logistic-regression circuit and fixed parameter chain, we compare a model-specific gradient-entry-level intervention with amortized feature-alignment caching and evaluate a policy for the resulting candidate schedule space.
+
+%% ---------------------------------------------------------------
+\section{Proposed Methodology}
+%% ---------------------------------------------------------------
+This section describes the full methodology used in this work. We begin with the dataset and the binary classification task formulation, followed by the feature extraction and preprocessing pipeline. We then describe the hospital--cloud trust-boundary architecture, the CKKS cryptographic configuration, the encrypted logistic-regression circuit, and the workload-aware scheduling framework with its feature-caching mechanism.
+
+\subsection{Dataset and Binary Classification Task}
+We use PTB-XL v1.0.3, a publicly available 12-lead ECG dataset containing 10-second recordings sampled at 100~Hz \cite{wagner2020ptbxl}. The raw database contains 21,799 records. We exclude 411 records without a mapped diagnostic statement, leaving 21,388 eligible records.
+
+The task is a project-specific binary abnormality-screening formulation. A record is labelled normal (class 0) only when all mapped diagnostic statements are \texttt{NORM}. A record is labelled abnormal (class 1) when at least one mapped non-\texttt{NORM} diagnostic statement is present, including records in which \texttt{NORM} co-occurs with a non-normal statement. This is not an official PTB-XL benchmark endpoint.
+
+The official stratified folds are retained. Folds 1--8 are used for training, fold 9 for validation, and fold 10 for the locked test evaluation. The patient-ID audit reported no patient overlap between the three splits.
+
+\begin{table}[!t]
+\caption{PTB-XL Splits Used in This Study}
+\label{tab:splits}
+\centering
+\footnotesize
+\begin{tabular}{lrrrr}
+\toprule
+Split & Folds & Records & Normal & Abnormal\\
+\midrule
+Training & 1--8 & 17,084 & 7,243 & 9,841\\
+Validation & 9 & 2,146 & 914 & 1,232\\
+Test & 10 & 2,158 & 912 & 1,246\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Feature Extraction and Preprocessing}
+Each ECG record contains 12 standard leads: I, II, III, aVR, aVL, aVF, and V1--V6. For each lead, we compute four summary statistics: mean, standard deviation, minimum, and maximum. Each record is therefore represented by $D=12\times4=48$ features. Before feature extraction, each lead is median-centred within the record. A standard scaler is fitted exclusively on training folds 1--8 and then applied to the validation and test records without refitting.
+
+\subsection{Hospital--Cloud Architecture and Trust Boundary}
+The workflow separates a trusted hospital client from an untrusted cloud service provider (CSP). The hospital generates the CKKS context and keys, retains the secret key, encrypts features and labels, and encrypts the current model weights. It sends public and evaluation keys to the CSP. The CSP performs the forward computation, polynomial activation, encrypted error calculation, optional level adjustment, feature alignment, and gradient dot products. Encrypted batch-gradient ciphertexts are returned to the hospital. The hospital decrypts these gradients, aggregates the batch contributions, applies regularization and clipping, performs the SGD update in plaintext, and re-encrypts the updated weights for the next epoch.
+
+\begin{figure*}[!t]
+\centering
+% =========================================================================
+% OPTION A: Native TikZ (Simple 1-line bullet points, strictly parallel arrows)
+% =========================================================================
+\resizebox{0.95\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\scriptsize,
+  flow/.style={-{Latex[length=2.5mm]},thick},
+  keyflow/.style={-{Latex[length=2.5mm]},thick,dashed,teal!80!black}
+]
+% 1. Hospital Realm Container (Left)
+\draw[draw=blue!70!black,rounded corners=4pt,fill=blue!3,thick] (0,0) rectangle (5.6,5.4);
+\node[font=\bfseries\small,text=blue!75!black,anchor=north] at (2.8,5.25) {Trusted Hospital (Client Realm)};
+\node[font=\tiny\itshape,text=gray!70!black,anchor=north] at (2.8,4.85) {Holds Secret Key $sk$ \textbar\ Plaintext SGD Updates};
+
+\node[anchor=north west,align=left,font=\scriptsize,text width=5.2cm] at (0.2,4.55) {
+  $\bullet$ \textbf{Key setup:} Generates $\{pk, evk\}$; retains $sk$\\[3pt]
+  $\bullet$ \textbf{Preprocessing:} 48 ECG features ($12\times4$ stats)\\[3pt]
+  $\bullet$ \textbf{SIMD packing:} $N=17,084 \to B=3$ batches\\[3pt]
+  $\bullet$ \textbf{Data encryption:} Encrypts $\Enc(X)$ and $\Enc(y)$ once\\[3pt]
+  $\bullet$ \textbf{Weight encryption:} Encrypts $\Enc(\mathbf{w}_t)$ each epoch\\[3pt]
+  $\bullet$ \textbf{Decryption:} Decrypts 144 gradients using $sk$\\[3pt]
+  $\bullet$ \textbf{SGD update:} $\mathbf{w}_{t+1} \leftarrow \mathbf{w}_t - \eta \clipg(\frac{1}{N}\mathbf{g}_t + \lambda \mathbf{w}_t)$\\[3pt]
+  $\bullet$ \textbf{Validation:} Plaintext evaluation on Fold 9
+};
+
+% 2. Cloud Realm Container (Right)
+\draw[draw=orange!80!black,rounded corners=4pt,fill=orange!3,thick] (10.4,0) rectangle (16.0,5.4);
+\node[font=\bfseries\small,text=orange!85!black,anchor=north] at (13.2,5.25) {Untrusted Cloud (CSP Realm)};
+\node[font=\tiny\itshape,text=gray!70!black,anchor=north] at (13.2,4.85) {Holds Public Keys \textbar\ Evaluates Encrypted Circuit};
+
+\node[anchor=north west,align=left,font=\scriptsize,text width=5.2cm] at (10.6,4.55) {
+  $\bullet$ \textbf{Scheduler:} CostModel\_v2 selects B-cache plan\\[3pt]
+  $\bullet$ \textbf{Feature cache:} Pre-aligns $\Enc(X)$ to L2 in RAM\\[3pt]
+  $\bullet$ \textbf{Forward pass:} $\Enc(z) = \sum \Enc(X_j) \cdot \Enc(w_j)$ ($L7 \to L6$)\\[3pt]
+  $\bullet$ \textbf{Activation:} Degree-3 polynomial $P_3(z)$ ($L6 \to L3$)\\[3pt]
+  $\bullet$ \textbf{Error step:} $\Enc(e) = \Enc(\hat{y}) - \Enc(y)$ ($L3$)\\[3pt]
+  $\bullet$ \textbf{Level drop:} Condition B rescales error ($L3 \to L2$)\\[3pt]
+  $\bullet$ \textbf{Gradient dot product:} $\Enc(e) \cdot \Enc(X_{\mathrm{cached}})$ ($L2 \to L1$)\\[3pt]
+  $\bullet$ \textbf{Output:} 144 batch gradients returned per epoch
+};
+
+% 3. Middle Parallel Communication Arrows (Zero Overlap!)
+% Gap is from x=5.6 to x=10.4 (4.8 cm wide)
+% Arrow 1: Keys (Setup) at y = 4.1
+\draw[keyflow] (5.6,4.1) -- (10.4,4.1)
+  node[midway,above=1pt,font=\scriptsize\bfseries,text=teal!80!black] {1. Keys $\{pk, evk\}$}
+  node[midway,below=1pt,font=\tiny,text=teal!80!black] {[Once at Setup]};
+
+% Arrow 2: Encrypted Data (Setup) at y = 3.0
+\draw[flow,teal!75!black] (5.6,3.0) -- (10.4,3.0)
+  node[midway,above=1pt,font=\scriptsize\bfseries,text=teal!75!black] {2. Data: $\Enc(X), \Enc(y)$}
+  node[midway,below=1pt,font=\tiny,text=teal!75!black] {[Once at Setup: 147 ct]};
+
+% Arrow 3: Weights (Per Epoch) at y = 1.9
+\draw[flow,blue!75!black] (5.6,1.9) -- (10.4,1.9)
+  node[midway,above=1pt,font=\scriptsize\bfseries,text=blue!75!black] {3. Weights: $\Enc(\mathbf{w}_t)$}
+  node[midway,below=1pt,font=\tiny,text=blue!75!black] {[Each Epoch: 48 ct]};
+
+% Arrow 4: Gradients (Per Epoch) at y = 0.8
+\draw[flow,red!75!black] (10.4,0.8) -- (5.6,0.8)
+  node[midway,above=1pt,font=\scriptsize\bfseries,text=red!75!black] {4. Gradients: $\Enc(\nabla \mathbf{w}_t)$}
+  node[midway,below=1pt,font=\tiny,text=red!75!black] {[Each Epoch: 144 ct]};
+
+\end{tikzpicture}%
+}
+% =========================================================================
+% OPTION B: Standalone PDF / PNG (From Draw.io or Python)
+% If you prefer using the pre-rendered vector image in Overleaf, uncomment:
+% \includegraphics[width=0.95\textwidth]{architecture_clean_reference.pdf}
+% =========================================================================
+\caption{Hospital--CSP architecture for CKKS-assisted logistic regression. Setup transfers public keys and encrypted feature matrices once; each epoch offloads updated weights $\Enc(\mathbf{w}_t)$ and returns 144 batch-gradient ciphertexts for client-side plaintext SGD update.}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{CKKS Configuration and SIMD Batching}
+We use TenSEAL 0.3.17 with the Microsoft SEAL RNS-CKKS backend \cite{microsoftseal}. The reported environment documents the backend version as a 3.7--4.0 range; the exact patch-level build should be pinned for a camera-ready reproduction. The fixed CKKS context is summarized in Table~\ref{tab:ckks}.
+
+\begin{table}[!t]
+\caption{CKKS Parameters Used in the Experiments}
+\label{tab:ckks}
+\centering
+\footnotesize
+\begin{tabular}{ll}
+\toprule
+Parameter & Value\\
+\midrule
+Polynomial modulus degree & $N_{\mathrm{poly}}=16,384$\\
+Configured coefficient moduli & $[60,40,40,40,40,40,40,60]$ bits\\
+Configured bit-length & 360 bits (including special prime)\\
+Fresh data-ciphertext primes & 7 (300 active data bits)\\
+Global scale & $\Delta=2^{40}$\\
+SIMD slots & 8,192\\
+Secret distribution (reported) & Uniform ternary\\
+Error distribution (reported) & Discrete Gaussian, $\sigma=3.2$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The final 60-bit prime is reserved for key-switching operations; it is not counted among the seven active data primes in a fresh ciphertext. With 17,084 training records and 8,192 slots, the training set is processed in $B=3$ batches of 8,192, 8,192, and 700 records. Feature columns are packed in SIMD slots, and the scalar weight for a feature is broadcast across the slots. The modulus parameters are reported for reproducibility; a formal security estimate should be tied to the exact SEAL build and the documented secret/error distributions rather than inferred from bit-length alone \cite{albrecht2018hestandard}.
+
+\subsection{Encrypted Logistic-Regression Circuit}
+Let $\mathbf{x}_i\in\mathbb{R}^{48}$ be the feature vector and $\mathbf{w}_t$ the weight vector at epoch $t$. The encrypted linear pass computes logits corresponding to
+\begin{equation}
+ z_i=\mathbf{x}_i^{\mathsf T}\mathbf{w}_t.
+\end{equation}
+Because a general exponential is not directly evaluated by the CKKS arithmetic circuit, the sigmoid is approximated by the degree-3 polynomial
+\begin{equation}
+ P_3(z)=0.5+0.15012z-0.001593z^3.
+ \label{eq:poly}
+\end{equation}
+The encrypted prediction error is formed as $\Enc(e)=\Enc(P_3(z))-\Enc(y_{\mathrm{aligned}})$. The label ciphertext is aligned to Level 3. Under Condition A, the error remains at Level 3. Under Condition B, the CSP multiplies the encrypted error by plaintext scalar 1.0; TenSEAL performs plaintext multiplication followed by automatic rescaling, moving the error from Level 3 to Level 2. This operation is denoted $\texttt{pt\_mul\_one\_rescale\_to\_next}$ and is not a standalone modulus-switch operation.
+
+For feature $j$ and batch $b$, the encrypted gradient contribution is computed as
+\begin{equation}
+ \Enc(g_{j,b})=\operatorname{slot\_sum}\!\left(\Enc(e_b)\times_{\mathrm{ct}}\Enc(X_{j,b})\right).
+\end{equation}
+The Galois rotation keys support slot summation. Condition A aligns each feature ciphertext to Level 3 using four level burns; Condition B aligns it to Level 2 using five level burns.
+
+The CSP returns $B\times D=3\times48=144$ encrypted batch-gradient ciphertexts per epoch. The hospital decrypts and aggregates the batch contributions, normalizes by the total training-set size, adds the $L_2$ term, clips the gradient, and applies the SGD update:
+\begin{align}
+ \mathbf{g}_t &= \frac{1}{N}\sum_{b=1}^{B}\mathbf{g}_{t,b}+\lambda\mathbf{w}_t,\\
+ \bar{\mathbf{g}}_t &= \clipg(\mathbf{g}_t,-1,1),\\
+ \mathbf{w}_{t+1} &= \mathbf{w}_t-\eta\bar{\mathbf{g}}_t,
+\end{align}
+where $N=17,084$, $\lambda=0.01$, and $\eta=0.05$. The updated weights are re-encrypted for the next epoch. Consequently, this architecture is CKKS-assisted privacy-preserving training with client-side gradient decryption and plaintext optimizer updates; it is not ciphertext-only optimizer training.
+
+\subsection{Workload-Aware Scheduling and Feature Caching}
+The scheduler evaluates the Cartesian product of two choices:
+\begin{itemize}
+  \item \textbf{Gradient-entry level:} Condition A starts gradient dot products at Level 3; Condition B first moves the encrypted error to Level 2.
+  \item \textbf{Feature-alignment policy:} repeated alignment burns feature ciphertexts for every batch in every epoch; cached alignment performs the required burns once before the first epoch and reuses the aligned ciphertexts.
+\end{itemize}
+These choices yield four schedules: A-repeat, A-cache, B-repeat, and B-cache. The cache holds aligned encrypted feature ciphertexts in memory; it does not cache predictions or gradients. The reported memory estimates are approximately 144~MB for A-cache and 108~MB for B-cache.
+
+\begin{table}[!t]
+\caption{Candidate Scheduling Configurations}
+\label{tab:schedules}
+\centering
+\footnotesize
+\begin{tabular}{llll}
+\toprule
+Schedule & Gradient entry & Alignment & Cache\\
+\midrule
+A-repeat & Level 3 & 4 burns & No\\
+A-cache & Level 3 & 4 burns & Yes\\
+B-repeat & Level 2 & 5 burns & No\\
+B-cache & Level 2 & 5 burns & Yes\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The policy selects the feasible schedule minimizing predicted total runtime:
+\begin{equation}
+ \mathcal{S}^{\star}=\arg\min_{\mathcal{S}\in\mathcal{F}}\widehat{T}_{\mathrm{total}}(\mathcal{S}),
+\end{equation}
+where feasibility requires valid level/scale alignment, maximum gradient absolute error no greater than $10^{-4}$, and cache memory within the configured budget. Cached alignment is selected only when its one-time setup cost is amortized over the planned epoch horizon.
+
+CostModel\_v2 decomposes runtime into profiled stages: weight encryption, forward computation, polynomial evaluation, error computation, Condition-B level adjustment, feature alignment, gradient dot products, and gradient decryption/aggregation. It maintains operation-latency profiles for persistent and fresh process contexts, rather than assuming a single global execution-context factor. The predicted total is represented as
+\begin{equation}
+ \widehat{T}_{\mathrm{total}}(\mathcal{S},E)=T_{\mathrm{setup}}(\mathcal{S})+\sum_{t=1}^{E}\widehat{T}_{\mathrm{epoch}}(\mathcal{S},t),
+\end{equation}
+where $T_{\mathrm{setup}}$ is zero for repeated alignment and is counted once for cached alignment.
+
+%% ---------------------------------------------------------------
+\section{Experimentation and Results}
+%% ---------------------------------------------------------------
+This section reports the results of the matched schedule experiment. We first characterize training convergence and gradient numerical fidelity under a reference configuration. We then compare the four candidate schedules by cumulative runtime, gradient-stage latency, and feature-caching effect. Finally, we report cost-model accuracy, policy agreement, and the locked test evaluation on fold 10. All timing statistics use population standard deviation ($\mathrm{ddof}=0$) as the primary measure of spread; sample standard deviations are additionally shown in square brackets.
+
+\subsection{Experimental Setup}
+All experiments were performed on a single AMD Zen 3 CPU system running Windows 11 Pro with Python 3.13.5 and TenSEAL 0.3.17. The project environment records the Microsoft SEAL backend as version 3.7--4.0. No GPU acceleration was used. The CKKS context and preprocessing were held fixed across the schedule comparisons.
+
+The matched schedule experiment comprised four schedules and three random seeds ($42$, $123$, and $2026$), with ten epochs per run. This gives 12 complete runs, 120 training epochs, and 360 batch steps. Epoch-horizon decisions for $E\in\{1,3,5,10\}$ were evaluated analytically using the policy; these were predictions, not separate full training runs. A separate three-epoch pilot run prospectively selected and executed B-cache.
+
+\subsection{Training Convergence and Numerical Fidelity}
+For the Seed-42 convergence run under Condition B, validation ROC-AUC increased from 0.616 at epoch 1 to approximately 0.790 at epoch 10, while validation accuracy increased from 0.583 to approximately 0.702. The maximum absolute difference between the decrypted homomorphic gradient and a matched double-precision plaintext reference was $6.87\times10^{-6}$ at epoch 1 and $4.34\times10^{-6}$ at epoch 10. Across the matched schedule experiments, the maximum reported gradient absolute error was $7.28\times10^{-6}$, below the configured tolerance of $10^{-4}$.
+
+\subsection{Schedule-Level Runtime}
+Table~\ref{tab:runtime} summarizes cumulative runtime and stage timings across the three matched seeds. Times are reported as mean $\pm$ population standard deviation ($\mathrm{ddof}=0$); sample standard deviations are included in square brackets for cumulative, epoch, and gradient timings.
+
+\begin{table*}[!t]
+\caption{Schedule-Level Runtime and Validation Results}
+\label{tab:runtime}
+\centering
+\footnotesize
+\begin{tabular}{lcccccc}
+\toprule
+Schedule & Gradient entry & Cumulative time (s) & Mean epoch (s) & Mean gradient (s) & ROC-AUC & Accuracy\\
+\midrule
+A-repeat & Level 3 & $136.07\pm11.68\,[14.30]$ & $13.61\pm1.17\,[1.43]$ & $7.07\pm0.61\,[0.75]$ & $0.7842\pm0.0041$ & $0.6990\pm0.0029$\\
+A-cache  & Level 3 & $126.29\pm6.08\,[7.44]$  & $12.41\pm0.59\,[0.72]$ & $7.58\pm0.40\,[0.49]$ & $0.7842\pm0.0041$ & $0.6990\pm0.0029$\\
+B-repeat & Level 2 & $115.10\pm14.62\,[17.91]$ & $11.51\pm1.46\,[1.79]$ & $4.12\pm0.52\,[0.64]$ & $0.7842\pm0.0041$ & $0.6990\pm0.0029$\\
+B-cache  & Level 2 & $86.11\pm4.09\,[5.00]$ & $8.37\pm0.39\,[0.48]$ & $3.85\pm0.20\,[0.24]$ & $0.7842\pm0.0041$ & $0.6990\pm0.0029$\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+The B-cache schedule had the lowest measured cumulative time for all three seeds. Relative to A-repeat, B-cache achieved a seed-matched mean speedup of $1.589\pm0.200\times$ (population standard deviation), while the ratio of aggregate mean runtimes was $1.580\times$. These are different statistics: the primary speedup is the mean of the per-seed ratios, whereas the aggregate ratio is the quotient of the two across-seed mean runtimes.
+
+\subsection{Gradient-Stage Speedup and Feature-Caching Effect}
+The isolated gradient-dot-product stage was faster at Level 2 than at Level 3. Under repeated alignment, mean gradient time decreased from 7.069~s (A-repeat) to 4.124~s (B-repeat), a ratio of approximately $1.714\times$. Under cached alignment, it decreased from 7.580~s (A-cache) to 3.850~s (B-cache), a ratio of approximately $1.969\times$. These ratios describe only the gradient stage and should not be confused with the $1.589\times$ cumulative training speedup.
+
+Feature caching reduced repeated alignment overhead. Under Condition B, B-repeat to B-cache yielded a seed-matched cumulative runtime ratio of $1.332\pm0.104\times$. The one-time B-cache alignment setup cost was approximately 2.31~s, after which measured per-epoch feature-alignment time was zero. The setup cost is therefore amortized across subsequent epochs. Caching trades this setup work for additional memory (approximately 108~MB for B-cache).
+
+\subsection{Pairwise Speedup Comparisons}
+Table~\ref{tab:speedups} gives seed-matched ratios and the ratio of aggregate mean runtimes. All seed-matched means and standard deviations use $\mathrm{ddof}=0$.
+
+\begin{table*}[!t]
+\caption{Seed-Matched Runtime Ratios}
+\label{tab:speedups}
+\centering
+\footnotesize
+\begin{tabular}{lccccc}
+\toprule
+Comparison & Seed 42 & Seed 123 & Seed 2026 & Mean $\pm$ pop. SD & Ratio of aggregate means\\
+\midrule
+A-repeat / B-repeat & 0.901 & 1.424 & 1.303 & $1.209\pm0.223$ & 1.182\\
+A-cache / B-cache & 1.421 & 1.574 & 1.410 & $1.468\pm0.075$ & 1.467\\
+A-repeat / A-cache & 0.937 & 1.155 & 1.147 & $1.080\pm0.101$ & 1.077\\
+B-repeat / B-cache & 1.477 & 1.277 & 1.241 & $1.332\pm0.104$ & 1.337\\
+A-repeat / B-cache & 1.332 & 1.819 & 1.617 & $1.589\pm0.200$ & 1.580\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Validation Metrics and Test Evaluation}
+Across the three seeds, mean validation ROC-AUC was $0.7842\pm0.0041$ and mean validation accuracy was $0.6990\pm0.0029$. Within each matched seed, no observed validation-metric difference between schedules was reported at the displayed precision. This indicates that the tested scheduling choices changed measured runtime without a measurable change in the reported validation results; it is not a formal statistical equivalence claim.
+
+After training and schedule decisions were frozen, the Seed-42 epoch-10 model was evaluated once on the locked fold-10 test split. The reported test ROC-AUC was 0.7670 and accuracy was approximately 0.6765. The test was performed in standard floating-point evaluation; no encrypted inference benchmark is claimed. These results are benchmark measurements and do not establish clinical deployment readiness.
+
+\subsection{Cost-Model Accuracy and Policy Agreement}
+CostModel\_v2 under-predicted the measured cumulative runtimes by a schedule-dependent amount: 10.20\% for A-repeat, 16.04\% for A-cache, 19.04\% for B-repeat, and 13.62\% for B-cache. The bias was therefore non-uniform. Nevertheless, the predicted aggregate schedule ordering (B-cache, B-repeat, A-cache, A-repeat from fastest to slowest) matched the measured ordering among the four tested alternatives. Spearman's rank correlation was reported as $\rho=1.000$ over these four schedule candidates. This is evidence of ranking agreement on the tested workload, not a generalization guarantee.
+
+For the ten-epoch workload, the policy recommended B-cache, which was also the empirically fastest measured schedule for each of the three matched seeds. The resulting empirical decision regret was 0\% in those three trials. The policy's recommendations at other epoch horizons were analytical predictions: it selected B-repeat for one epoch and B-cache for three, five, and ten epochs. These horizon predictions were not separate full training experiments.
+
+\subsection{Limitations}
+The study uses three matched random seeds and one hardware platform. The cost model under-predicts absolute runtime, and the exact backend patch-level version is reported as a range. The CSP is assumed to be semi-honest; malicious-server correctness, timing/access-pattern side channels, and differential privacy are not addressed. The hospital decrypts gradients and performs optimizer updates in plaintext, so the system is not ciphertext-only training. The binary PTB-XL endpoint is project-defined, and the validation results should not be interpreted as clinical validation.
+
+%% ---------------------------------------------------------------
+\section{Conclusions}
+%% ---------------------------------------------------------------
+This paper evaluated workload-aware scheduling for CKKS-assisted logistic-regression training on a 48-feature PTB-XL ECG representation. The study compared four schedules formed by two choices: gradient entry at Level 3 or Level 2, and repeated or cached feature alignment. In the matched three-seed, ten-epoch experiment, B-cache reduced cumulative runtime from 136.07~s to 86.11~s in the reported mean results, corresponding to a seed-matched mean speedup of $1.589\pm0.200\times$. Gradient-stage times also decreased when the computation entered at Level 2, while feature caching amortized repeated alignment work over multiple epochs. The reported maximum gradient absolute error remained below $7.28\times10^{-6}$, and validation metrics did not differ across schedules at the reported precision.
+
+The results support workload-specific scheduling as a practical optimization for the evaluated CKKS logistic-regression workload. They do not establish universal schedule optimality or clinical performance. Future work should evaluate more seeds and hardware platforms, pin the exact cryptographic backend version, improve absolute runtime prediction, investigate additional workloads and parameter chains, and explore mechanisms for reducing or eliminating client-side gradient decryption where the application requires ciphertext-only updates.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
