@@ -81,9 +81,18 @@ Per the *Homomorphic Encryption Standard* (Albrecht et al., 2018), for $N_{\text
   - *Scoping Statement*: The selected parameter set satisfies the stated 128-bit security parameter limit under the cited Homomorphic Encryption Standard (Albrecht et al., 2018) and its documented ternary secret-key and discrete Gaussian error ($\sigma = 3.2$) assumptions.
 
 ### 4.2 Circuit Modulus States:
+> [!NOTE]
+> **Modulus Level Convention Update (Phase 1B / 1D)**:
+> In the unified project accounting matching runtime `get_levels(enc) == coeff_modulus_size()`, **Level $k$ ($L_k$) has exactly $k$ active RNS data primes** totaling $20 + 40k$ bits (with zero-indexed SEAL `chain_index = k - 1`):
+> - Fresh inputs ($X, y, w$): **Level 7** ($7$ active primes, $300\text{ bits}$, `chain_index = 6`).
+> - Linear predictor $z$: **Level 6** ($6$ active primes, $260\text{ bits}$, `chain_index = 5`).
+> - Polynomial activation $P_3(z)$ and error $e$: **Level 3** ($3$ active primes, $140\text{ bits}$, `chain_index = 2`).
+> - Condition B error (after `pt_mul_one_rescale_to_next`): **Level 2** ($2$ active primes, $100\text{ bits}$, `chain_index = 1`).
+> - Returned gradients: **Level 2** ($100\text{ bits}$) for Condition A; **Level 1** ($1$ prime, $60\text{ bits}$, `chain_index = 0`) for Condition B.
+
 1. **Input**: Fresh features $X$ and weights $w$ enter at **Level 7** ($7$ active primes, $300\text{ bits}$).
 2. **Forward**: $z = \sum_{j=1}^D X_j \cdot w_j$ consumes 1 level, dropping to **Level 6** ($6$ primes, $260\text{ bits}$).
-3. **Activation**: $P_3(z) = c_0 + c_1 z + c_3 z^3$ evaluates $z^3$ via $(z \cdot z) \cdot z$, consuming 3 levels, dropping to **Level 3** ($4$ primes, $180\text{ bits}$).
+3. **Activation**: $P_3(z) = c_0 + c_1 z + c_3 z^3$ evaluates $z^3$ via $(z \cdot z) \cdot z$, consuming 3 levels, dropping to **Level 3** ($3$ active primes, $140\text{ bits}$).
 4. **Error**: $e = P_3(z) - \text{burn}(y, 4)$ aligns the label to Level 3 via 4 plaintext scale multiplications.
 
 ---
@@ -95,14 +104,14 @@ At the error computation boundary ($e \in \text{Level 3}$), the circuit faces a 
 ### 5.1 Condition A (Modulus Level 3 Gradient Entry)
 - Error ciphertext $e$ enters the gradient calculation directly at Level 3.
 - Feature columns $X_j$ must be aligned to Level 3 by applying 4 depth-consuming operations: $\text{burn}(X_j, 4)$.
-- Gradient multiplications are executed at Level 3 (4 active primes) and output at Level 2.
+- Gradient multiplications are executed at Level 3 (3 active primes, 140 bits) and output at Level 2 (2 active primes, 100 bits).
 
 ### 5.2 Condition B (Controlled Level 2 Gradient Entry)
 - Error ciphertext $e$ undergoes a controlled level reduction via:
   $$\text{enc\_err\_adj} = e \cdot 1.0$$
-  In TenSEAL, multiplying by scalar $1.0$ performs `multiply_plain` followed immediately by `rescale_to_next`, dropping $e$ to **Level 2** ($3$ active primes, $140\text{ bits}$).
+  In TenSEAL, multiplying by scalar $1.0$ performs `multiply_plain` followed immediately by `rescale_to_next`, dropping $e$ to **Level 2** ($2$ active primes, $100\text{ bits}$).
 - Feature columns $X_j$ are aligned to Level 2 via $\text{burn}(X_j, 5)$.
-- Gradient multiplications are executed at Level 2 (3 active primes) and output at Level 1.
+- Gradient multiplications are executed at Level 2 (2 active primes, 100 bits) and output at Level 1 (1 active prime, 60 bits).
 - *Terminology Clarification*: Condition B is **not** a pure SEAL `ModSwitchToNext` call, as TenSEAL does not expose standalone modulus switching.
 
 ---
