@@ -81,7 +81,6 @@ We formulate four execution plans crossing gradient-entry level ($L_3$ vs. $L_2$
 │   ├── references.bib                     # 39-entry BibTeX bibliography
 │   └── figures/                           # Vector architecture PDF + publication PNGs (300 DPI)
 └── docs/
-    ├── INTERVIEW_GUIDE.md                 # End-to-end walkthrough & interviewer Q&A prep
     ├── ARCHITECTURE.md                    # System design & RNS-CKKS level-progression diagrams
     ├── EXPERIMENTS.md                     # Detailed protocol & verified metrics
     ├── ENVIRONMENT.md                     # Hardware, OS & pinned library specifications
