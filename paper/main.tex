@@ -1,0 +1,824 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{array}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[section]{placeins}
+\usepackage{flafter}
+\usepackage[colorlinks=true,
+            linkcolor=blue,
+            citecolor=blue,
+            urlcolor=blue]{hyperref}
+
+\graphicspath{{figures/}}
+
+\newcommand{\Enc}{\operatorname{Enc}}
+\newcommand{\Dec}{\operatorname{Dec}}
+\newcommand{\CKKS}{\mathrm{CKKS}}
+
+\begin{document}
+
+\title{Workload-Aware Scheduling for CKKS-Assisted Privacy-Preserving Logistic Regression on PTB-XL ECG Data}
+
+\author{\IEEEauthorblockN{Shivam Mishra, Vikas Sharma}
+\IEEEauthorblockA{Department of Computer Science and Engineering\\
+National Institute of Technology Uttarakhand, Srinagar, India\\
+Email: mishrashivam7465@gmail.com}}
+
+\maketitle
+
+\begin{abstract}
+Training binary logistic regression (LR) models under Cheon--Kim--Kim--Song (CKKS) homomorphic encryption incurs high CPU latency because ciphertext multiplications and rotations slow linearly with the active prime count of the modulus chain. In standard circuits, prediction errors enter high-fanout gradient dot products at an unnecessarily high modulus level, and static feature columns are re-aligned every epoch. We evaluate two optimizations under a hospital--cloud trust boundary that keeps electrocardiogram (ECG) records, secret keys, and optimizer updates on the trusted client. Specifically, we step prediction errors down from Level~3 to Level~2 prior to gradient dot products and cache aligned feature ciphertexts in server memory once at setup. Crossing these two choices defines four candidate plans ranked by an operation-profiled analytical cost model. Evaluated across three random seeds over ten epochs on 17,084 PTB-XL training records, the cached Level-2 plan reduced mean cumulative training time from 136.07~s to 86.11~s. This yields a 1.59x mean speedup (95\% confidence interval [CI] $[0.98, 2.20]$) over the uncached Level-3 baseline, and a 1.47x speedup (95\% CI $[1.24, 1.70]$) from level reduction under caching. All plans preserved identical validation receiver operating characteristic area under the curve (ROC-AUC, 0.7842) within $7.28\times 10^{-6}$ gradient error of plaintext, reaching locked Fold-10 test ROC-AUC 0.7670 (95\% CI $[0.747, 0.787]$).
+\end{abstract}
+
+\begin{IEEEkeywords}
+CKKS, homomorphic encryption, privacy-preserving machine learning, logistic regression, workload scheduling, electrocardiography.
+\end{IEEEkeywords}
+
+%% ---------------------------------------------------------------
+\section{Introduction}
+%% ---------------------------------------------------------------
+A regional hospital network collecting 12-lead ECGs seeks to train automated cardiac screening models without exposing unencrypted waveforms or clinical features to external servers~\cite{wood2020survey}. Delegating multi-epoch training to a third-party cloud service provider (CSP) offers elastic compute and managed execution. However, outsourcing is rational only if patient records and secret keys remain confidential against a semi-honest server while cryptographic and transfer costs remain modest~\cite{pulidogaytan2021ppnn}. The CKKS homomorphic encryption (HE) scheme~\cite{cheon2017ckks} supports approximate real-valued arithmetic over ciphertexts under Ring Learning With Errors (RLWE) hardness~\cite{albrecht2018hestandard}, allowing continuous clinical features and gradients to be processed remotely without server-side decryption.
+
+LR provides a natural baseline for CKKS-assisted clinical screening because its linear forward pass and low-degree polynomial sigmoid approximation require shallow multiplicative depth~\cite{kim2018approx,han2019scale,naresh2025helr}. Still, ciphertext multiplications and Galois slot rotations scale linearly with the active prime count in the Residue Number System (RNS) modulus chain. Standard circuits leave prediction errors at the post-activation level before high-fanout gradient dot products and repeat identical feature alignments every epoch. By contrast, neural split-learning protocols such as HESplitNet~\cite{khan2023hesplitnet,nguyen2023split} run early convolutional layers locally and transfer encrypted intermediate activations per mini-batch, incurring high communication and multi-hour epoch runtimes. Quantifying how circuit scheduling affects linear HE training---and how linear models compare with richer plaintext and split-learning architectures---is necessary before deployment.
+
+This study addresses four concrete research questions for outsourced CKKS-assisted binary ECG LR on a commodity CPU CSP:
+\begin{enumerate}
+  \item \textbf{RQ1 (Modulus-level placement):} Within the same parameter chain, how much runtime does stepping prediction errors down from Level~3 to Level~2 before gradient dot products save compared with a Level-3 baseline without degrading gradient fidelity or classification metrics?
+  \item \textbf{RQ2 (Feature-alignment caching):} When does one-time setup alignment and server RAM caching of static feature columns amortize its setup time compared with per-epoch re-alignment?
+  \item \textbf{RQ3 (Runtime cost modeling):} How accurately can an operation-profiled analytical cost model predict cumulative training times and rank candidate plans without running training trials?
+  \item \textbf{RQ4 (End-to-end cost and accuracy trade-off):} What is the end-to-end compute and serialized communication cost of our CKKS-assisted pipeline, and how does its accuracy compare with plaintext neural baselines and HESplitNet~\cite{khan2023hesplitnet,nguyen2023split} under matched binary evaluation?
+\end{enumerate}
+
+To answer these questions under a client--cloud trust boundary (keeping plaintext data, secret keys, regularization, clipping, and full-batch gradient descent [GD] updates on the hospital client), we make four contributions:
+\begin{itemize}
+  \item We implement a Single Instruction Multiple Data (SIMD) column-packed CKKS-assisted LR pipeline over 48 median-centered ECG features and prove that trailing zero-padded batch slots introduce zero gradient bias.
+  \item We formulate and evaluate four execution plans crossing gradient-entry level (Level~3 vs.\ stepped-down Level~2) with repeated vs.\ cached feature alignment.
+  \item We build an operation-decomposed analytical cost model and planner with ciphertext RAM estimation to predict cumulative training times and select amortization-positive plans across training horizons.
+  \item We conduct a multi-seed evaluation on PTB-XL measuring runtime speedups, gradient error, serialized bandwidth, and binary classification metrics against matched plaintext and raw-waveform baselines.
+\end{itemize}
+
+Across three matched random seeds over 10 epochs on 17,084 PTB-XL records, combining Level-2 gradient entry with cached alignment reduced mean cumulative training time from 136.07~s to 86.11~s. This achieves a 1.59x mean speedup (95\% CI $[0.98, 2.20]$) over the uncached Level-3 baseline and 1.47x (95\% CI $[1.24, 1.70]$) from level reduction under caching. One-time setup caching (2.42~s) amortized positively for horizons of $E \ge 2$ epochs. Despite 10.21\%--19.04\% per-run mean timing under-prediction, the cost model ranked all four plans identically to measured runtimes ($\rho = 1.000$, 0.00\% decision regret). All plans produced matching validation ROC-AUC (0.7842) within $7.28\times 10^{-6}$ maximum gradient deviation from plaintext, with serialized traffic of $\approx 0.20$~GB at setup and $\approx 0.10$~GB/epoch under Condition~B (8.37~s/epoch mean). On locked Fold-10 ($N=2{,}158$), CKKS-LR matched its plaintext polynomial reference identically (ROC-AUC 0.7670, 95\% CI $[0.747, 0.787]$). It trades accuracy below raw-waveform \emph{HESplitNet ECGConv1D} (0.8977) and a plaintext multilayer perceptron (MLP, 0.8623) for orders-of-magnitude lower encrypted runtime and bandwidth.
+
+The remainder of this paper is organized as follows. Section~\ref{sec:related} reviews related literature on homomorphic logistic regression and CKKS systems optimization and identifies the research gap. Section~\ref{sec:methodology} presents the general, dataset-agnostic methodology covering trust partitioning, RNS-CKKS background, SIMD batching, circuit arithmetic, cost-model-guided planning, and security analysis. Section~\ref{sec:results} details the experimental dataset, configuration parameters, evaluation metrics, and empirical results organized by research question. Section~\ref{sec:comparison} presents same-split binary baseline comparisons, end-to-end communication cost, and non-like-for-like efficiency context relative to split learning. Section~\ref{sec:discussion} discusses internal, external, and construct threats to validity alongside deployment implications. Section~\ref{sec:conclusion} concludes the study alongside code/data availability and ethics statements. Finally, Appendix~\ref{app:seal_mapping} maps active-prime levels to Microsoft SEAL chain indices, Appendix~\ref{app:platform_details} records hardware, operating system, and software environment manifests, and Appendix~\ref{app:additional_tables} provides calibrated CKKS primitive latencies and full boundary-grid summary tables.
+
+%% ---------------------------------------------------------------
+\section{Related Work}
+\label{sec:related}
+%% ---------------------------------------------------------------
+Prior literature spans four areas closely related to outsourced clinical model training under approximate homomorphic encryption: encrypted logistic regression and multi-party learning protocols, CKKS compilers and library level management, CKKS security considerations in iterative applications, and privacy-preserving ECG analysis on PTB-XL. Table~\ref{tab:related_work} summarizes these research lines alongside this study.
+
+\begin{table*}[!t]
+\caption{Summary of Related Work Across Encrypted Training, CKKS Systems/Security, and Privacy-Preserving ECG Benchmarks}
+\label{tab:related_work}
+\centering
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}p{3.4cm}p{4.3cm}p{4.3cm}p{4.6cm}@{}}
+\toprule
+Work & Approach & Strength & Scope / Relation to This Work\\
+\midrule
+Aono et al.~\cite{aono2016scalable} & Additive HE scalar-product outsourcing + client sigmoid & Minimal server multiplicative depth & Does not perform encrypted polynomial activations or CKKS packing\\
+Kim et al.~\cite{kim2018approx,kim2018secure}; Han et al.~\cite{han2019scale} & Non-interactive CKKS LR, polynomial sigmoid, SIMD/NAG & Depth-bounded encrypted training & Evaluates packing/optimizers rather than gradient-entry level vs.\ cache schedules\\
+Carpov et al.~\cite{carpov2020semiparallel}; Kim et al.~\cite{kim2020secure}; SPINDLE~\cite{froelicher2021spindle}; Froelicher et al.~\cite{froelicher2021truly}; Mouchet et al.~\cite{mouchet2021mhe} & Semi-parallel FHE; HE+DP; multiparty RLWE federated training & Multi-site confidentiality without single trusted decryptor & Assumes multi-party collective protocols rather than single-client cloud scheduling\\
+Bergamaschi et al.~\cite{bergamaschi2019gwas}; Chiang~\cite{chiang2022quadratic}; Wei et al.~\cite{wei2025secure}; Chen et al.~\cite{chen2024breast}; Naresh \& Reddi~\cite{naresh2025helr}; HETAL~\cite{lee2023hetal} & Batched 30k GWAS LR; quadratic/momentum SGD; CKKS transfer learning & Scales to parallel models, faster gradients, and neural heads & Focuses on optimizer/matrix math rather than feature-alignment cache amortization\\
+CHET~\cite{dathathri2019chet}; EVA~\cite{dathathri2020eva}; Viand et al.~\cite{viand2021sok,viand2023heco}; HECATE~\cite{lee2022hecate}; ELASM~\cite{lee2023elasm}; OpenFHE~\cite{albadawi2022openfhe} & Compilers, IRs, DAG rescaling, and library auto-rescaling & Automates scale/level assignment on static graphs & Targets general DAG compilation rather than cross-epoch static input caching\\
+DaCapo~\cite{cheon2024dacapo}; Orbit~\cite{zhou2026orbit}; Grafting~\cite{cheon2025grafting}; Li \& Micciancio~\cite{li2021security} & Bootstrap/ILP planning; RNS scale decoupling; CKKS security analysis & Optimizes deep bootstrapped graphs; characterizes output leakage & Targets bootstrapped graphs / formal security rather than leveled LR caching\\
+Barni et al.~\cite{barni2011ecg}; HESplitNet~\cite{khan2023hesplitnet,nguyen2023split}; PTB-XL(+)~\cite{wagner2020ptbxl,strodthoff2021ptbxl,strodthoff2023ptbxlplus} & Garbled/HE ECG models; CKKS split CNNs; ECG benchmarks & Establishes raw-waveform accuracy benchmarks on PTB-XL & High split-learning bandwidth/runtime; lacks tabular CKKS-LR comparison on identical splits\\
+\midrule
+\textbf{This work} & Client-assisted CKKS-LR; Level-2 gradient step-down + static feature cache + analytical cost model & 1.59x mean speedup (95\% CI $[0.98, 2.20]$); $\rho=1.000$ ranking; binary PTB-XL & Bias-free linear model; semi-honest single CSP; local client gradient decryption\\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\subsection{Homomorphic Logistic Regression and Encrypted Training}
+Early privacy-preserving logistic regression combined additively homomorphic scalar-product outsourcing with client-side sigmoid evaluation~\cite{aono2016scalable}, whereas non-interactive leveled CKKS formulations introduced low-degree polynomial sigmoid approximations and SIMD ciphertext packing for single-server training~\cite{kim2018approx,kim2018secure}. Subsequent work scaled encrypted training via refined batching and Nesterov accelerated gradient updates~\cite{han2019scale}, semi-parallel encoding on genomic cohorts~\cite{carpov2020semiparallel}, quadratic and momentum-accelerated gradient variants~\cite{chiang2022quadratic,wei2025secure}, and clinical TenSEAL or segmented pipelines~\cite{chen2024breast,naresh2025helr}. Beyond single-model logistic regression, Bergamaschi et al.~\cite{bergamaschi2019gwas} trained 30,000 logistic regression models simultaneously via CKKS slot packing for genome-wide association studies, and HETAL~\cite{lee2023hetal} extended encrypted CKKS training to transfer-learning classification heads with diagonal matrix packing and high-precision softmax approximations.
+
+A parallel thread replaces single-key outsourcing with interactive or multiparty homomorphic encryption built on Ring-LWE~\cite{mouchet2021mhe}. Distributed clinical systems such as SPINDLE~\cite{froelicher2021spindle} and federated precision-medicine pipelines~\cite{froelicher2021truly}, as well as hybrid HE plus differential-privacy designs~\cite{kim2020secure}, keep data partitioned across multiple institutions and perform collective decryption or re-encryption. In contrast, our deployment assumes a single hospital holding all training data and secret keys while outsourcing arithmetic to a semi-honest cloud server.
+
+\subsection{CKKS Compilers, Level Management, and Security}
+Automated FHE compilation and scale management form a mature systems literature, surveyed systematically by Viand et al.~\cite{viand2021sok}. Domain and vector compilers such as CHET~\cite{dathathri2019chet}, EVA~\cite{dathathri2020eva}, and HECO~\cite{viand2023heco} automate layout, scale assignment, and rescaling insertion, while HECATE~\cite{lee2022hecate} and ELASM~\cite{lee2023elasm} optimize error--latency trade-offs across static computation DAGs. For deep circuits exceeding leveled depth, DaCapo~\cite{cheon2024dacapo} and Orbit~\cite{zhou2026orbit} schedule automatic bootstrapping, Grafting~\cite{cheon2025grafting} decouples logical scales from RNS prime word sizes, and libraries including Microsoft SEAL~\cite{microsoftseal}, TenSEAL~\cite{benaissa2021tenseal}, and OpenFHE~\cite{albadawi2022openfhe} (via flexible automatic rescaling modes) expose differing level-management trade-offs verified in cross-library benchmarks~\cite{faneela2025benchmark}.
+
+For iterative training protocols, Li and Micciancio~\cite{li2021security} proved that standard IND-CPA CKKS is vulnerable to key-recovery attacks whenever an adversary observes decrypted approximate outputs alongside ciphertexts. Protocols that return decrypted gradients to an untrusted server therefore require extra defenses such as noise flooding or multiparty decryption~\cite{mouchet2021mhe}. In single-owner client-assisted training, the hospital retains $sk$ and decrypts batch gradients locally without returning plaintexts to the server.
+
+\subsection{Privacy-Preserving ECG Analysis and PTB-XL Benchmarks}
+Privacy-preserving ECG analytics date back to Barni et al.~\cite{barni2011ecg}, who classified heartbeats via secure multiparty computation over branching programs and neural networks. More recently, HESplitNet~\cite{khan2023hesplitnet,nguyen2023split} combined client-side convolutional layers on raw 12-lead waveforms with server-side CKKS evaluation over encrypted intermediate activations. On the clinical benchmark side, PTB-XL~\cite{wagner2020ptbxl} established standardized patient-stratified ECG splits, Strodthoff et al.~\cite{strodthoff2021ptbxl} benchmarked deep waveform classifiers across PTB-XL diagnostic tasks, and PTB-XL+~\cite{strodthoff2023ptbxlplus} provided standardized extracted ECG feature representations.
+
+Existing encrypted logistic regression studies, multiparty frameworks, and general-purpose CKKS compilers evaluate algorithmic approximations, multi-site protocols, or static-DAG scale assignment, rather than isolating how per-stage modulus-level step-down before gradient dot products interacts with cross-epoch static feature caching. Specifically, there remains a need for an empirical multi-seed characterization---matched against a calibrated cost model and controlled binary PTB-XL benchmarks including HESplitNet---of when gradient-level reduction and alignment caching pay off and what compute, serialized bandwidth, and predictive accuracy trade-offs result.
+
+%% ---------------------------------------------------------------
+\section{Proposed Methodology}
+\label{sec:methodology}
+%% ---------------------------------------------------------------
+This section presents our general, dataset- and library-independent methodology for workload-aware CKKS-assisted privacy-preserving binary logistic regression. We describe the client--cloud architecture, RNS-CKKS level-management background, SIMD column packing, encrypted circuit, operation counts, and cost-model-guided planner. Table~\ref{tab:notation} summarizes all recurring symbols.
+
+\begin{table}[!t]
+\caption{Summary of Recurring Notation}
+\label{tab:notation}
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}ll@{}}
+\toprule
+Symbol & Meaning\\
+\midrule
+$N, D$ & Training sample count and feature dimension\\
+$N_{\mathrm{poly}}, S$ & Cyclotomic ring degree and SIMD slot capacity ($S = N_{\mathrm{poly}}/2$)\\
+$B$ & Number of SIMD batches ($B = \lceil N / S \rceil$)\\
+$L_k, L_{\max}$ & Ciphertext level with $k$ active data primes ($k \in \{1,\dots,L_{\max}\}$)\\
+$P, \Delta$ & Reserved key-switching prime and global CKKS scaling factor\\
+$d, d_{\mathrm{poly}}, P_d$ & Activation polynomial degree, consumed levels, and polynomial\\
+$L_{\mathrm{err}}, L_{\mathrm{grad}}, r$ & Error level, gradient-entry level, and step-down count ($r \ge 0$)\\
+$b_y, b_X$ & Level burns for label alignment and feature alignment\\
+$\mathbf{x}_i, y_i, \mathbf{w}_t$ & Feature vector, binary label, and epoch-$t$ weight vector\\
+$\lambda, C, \eta$ & $L_2$ regularization weight, gradient clip bound, and learning rate\\
+$\mathcal{S}, \kappa$ & Candidate execution plan and runtime worker context\\
+$\widehat{T}_{\mathrm{epoch}}, \widehat{T}_{\mathrm{total}}$ & Cost-model predicted epoch and cumulative training time\\
+$M_{\mathrm{cache}}, M_{\mathrm{budget}}$ & Cached feature ciphertext RAM footprint and RAM budget\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\subsection{System Architecture and Data Flow}
+The training architecture partitions execution between a \emph{trusted client} (hospital) owning raw data and secret keys, and an \emph{untrusted CSP} executing ciphertext arithmetic under a semi-honest threat model. Fig.~\ref{fig:ckks_hospital_cloud} illustrates the end-to-end architecture and message flows.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.95\textwidth]{fig_architecture.pdf}
+\caption{Client--cloud architecture partitioning key management and plaintext optimization from CKKS-encrypted training.}
+\label{fig:ckks_hospital_cloud}
+\end{figure*}
+
+As shown in Fig.~\ref{fig:ckks_hospital_cloud}, the trusted client contains three local modules:
+\begin{enumerate}
+  \item \emph{Key Setup \& Encryption} generates the public key $pk$, client-retained secret key $sk$, and evaluation key set $evk$ (relinearization and Galois rotation keys). It packs training features and labels into batched ciphertexts $\Enc(X)$ and $\Enc(y)$, transmitting $\{pk, evk\}$ (Flow~1) and $\{\Enc(X), \Enc(y)\}$ (Flow~2) once at setup.
+  \item \emph{Secure Training Loop} encrypts the current weights into $\Enc(\mathbf{w}_t)$ each epoch (Flow~3) and receives encrypted batch gradients $\Enc(\nabla\mathbf{w}_t)$ (Flow~4), decrypting them locally with $sk$.
+  \item \emph{Local Model Optimization} aggregates batch gradients, applies $L_2$ regularization and norm clipping, updates $\mathbf{w}_t$ via full-batch GD, and tracks local validation metrics.
+\end{enumerate}
+On the untrusted CSP side, the \emph{Planner \& Cache} module selects an execution plan via the analytical cost model and, when caching is selected, aligns static feature ciphertexts once into server RAM. Each epoch, the \emph{Encrypted Forward Pass} evaluates linear predictors and polynomial activations over $\Enc(X)$ and $\Enc(\mathbf{w}_t)$. The \emph{Encrypted Gradients} module then forms prediction errors, performs plan-specific level adjustment, evaluates gradient dot products, and returns encrypted gradients via Flow~4. The CSP holds neither $sk$ nor plaintext patient records at any stage.
+
+\subsection{Background on RNS-CKKS Levels, Rescaling, and Cost Scaling}
+In leveled RNS-CKKS~\cite{cheon2017ckks}, a ciphertext $(c_0, c_1) \in R_{Q_k}^2$ lives over the residue ring $R_{Q_k} = \mathbb{Z}_{Q_k}[X]/(X^{N_{\mathrm{poly}}}+1)$. Its active ciphertext modulus $Q_k = \prod_{i=0}^{k-1} q_i$ comprises $k \in \{1, \dots, L_{\max}\}$ active RNS data primes, alongside one reserved key-switching prime $P$. Throughout this paper, level $L_k$ denotes $k$ active data primes, and fresh inputs start at $L_{\max}$.
+
+Two operations advance ciphertexts downward along the modulus chain:
+\begin{itemize}
+  \item \textbf{Rescaling ($\operatorname{RS}$):} Applied after multiplication to control scale growth, $\operatorname{RS}$ divides coefficients by $q_{k-1}$ and drops $q_{k-1}$ ($L_k \to L_{k-1}$), restoring the message scale from $\Delta^2$ to $\Delta^2 / q_{k-1} \approx \Delta$.
+  \item \textbf{Modulus Switching ($\operatorname{MS}$):} Drops trailing prime(s) ($L_k \to L_{k'}$, $k' < k$) without altering $\Delta$, aligning an operand from a shallower branch to a deeper circuit branch. When an API lacks standalone CKKS $\operatorname{MS}$, multiplying by encoded unit scalar $1.0$ followed by $\operatorname{RS}$ achieves identical level reduction and scale preservation.
+\end{itemize}
+Core RNS primitives iterate independently over the $k$ active moduli (and $k+1$ primes including $P$ during key switching)~\cite{cheon2017ckks,faneela2025benchmark}. This includes Number Theoretic Transforms (NTT/INTT), coefficient multiplications, relinearization, and Galois rotations. Per-operation compute therefore scales linearly with $k$:
+\begin{equation}
+\label{eq:rns_cost}
+ \operatorname{Cost}_{\mathrm{op}}(L_k) \propto k \cdot N_{\mathrm{poly}}\log N_{\mathrm{poly}} \;+\; k \cdot N_{\mathrm{poly}}.
+\end{equation}
+Reducing the active level by even one prime ($L_k \to L_{k-1}$) prior to high-fanout gradient multiplications and rotations yields a proportional speedup (Eq.~\eqref{eq:rns_cost}).
+
+\subsection{Problem Formulation, Preprocessing, and SIMD Column Packing}
+We consider a binary clinical screening task assigning each record a label $y \in \{0, 1\}$. Class~$0$ denotes exclusively normal findings, and class~$1$ denotes any abnormal finding (including mixed annotations). Records lacking valid diagnostic mappings are excluded before partitioning into patient-disjoint stratified folds across training, validation, and locked test splits.
+
+Each multi-channel record undergoes within-record median centering per channel prior to computing fixed summary statistics (location, spread, and extrema), forming $\mathbf{x}_i \in \mathbb{R}^D$. A standardizer (zero mean, unit variance) is fitted on training data and applied unchanged to validation and test splits.
+
+Under RLWE security bounds~\cite{albrecht2018hestandard}, each ciphertext packs $S = N_{\mathrm{poly}}/2$ real slots, partitioning $N$ training records into $B = \lceil N / S \rceil$ batches. Feature columns $j \in \{1, \dots, D\}$ in batch $b \in \{1, \dots, B\}$ are encrypted into ciphertexts $\Enc(X_{j,b})$ ($B \times D$ ciphertexts total), and batch label vectors into $\Enc(y_b)$ ($B$ ciphertexts total). Unused trailing slots in both features and labels are zero-padded under encryption. Each epoch, scalar weights $w_{t,j}$ are broadcast across all $S$ slots of fresh ciphertexts $\Enc(w_{t,j})$ at level $L_{\max}$.
+
+\subsection{Encrypted Full-Batch Logistic Regression Circuit}
+At epoch $t$, for each batch $b \in \{1, \dots, B\}$, the CSP computes the encrypted linear predictor using ciphertext--ciphertext multiplication ($\times_{\mathrm{ct}}$):
+\begin{equation}
+\label{eq:linear_fwd}
+ z_i = \mathbf{x}_i^{\mathsf T}\mathbf{w}_t, \qquad \Enc(z_b) = \sum_{j=1}^{D}\Enc(X_{j,b}) \times_{\mathrm{ct}} \Enc(w_{t,j}).
+\end{equation}
+In~\eqref{eq:linear_fwd}, relinearization and rescaling are applied immediately after \emph{each} of the $D$ ciphertext--ciphertext feature products (lowering every product term from $L_{\max}$ to $L_{\max}-1$ prior to summation), rather than once after accumulating the sum.
+
+The non-arithmetic logistic sigmoid $\sigma(z) = (1+e^{-z})^{-1}$ is approximated over bounded logit range $[-R, R]$ by an odd-degree $d$ Chebyshev polynomial with scalar coefficients $c_0, c_{2m+1} \in \mathbb{R}$~\cite{kim2018approx}:
+\begin{equation}
+ P_d(z) = c_0 + \sum_{m=0}^{(d-1)/2} c_{2m+1} z^{2m+1}.
+\end{equation}
+Evaluated in the monomial power basis via ciphertext multiplications and level-aligned plaintext scalar multiplications, $P_d(z)$ consumes $d_{\mathrm{poly}}$ modulus levels to emit $\Enc(P_d(z_b))$ at error level $L_{\mathrm{err}} = L_{\max} - 1 - d_{\mathrm{poly}}$. Because $P_d(z)$ diverges outside $[-R, R]$, polynomial approximation error relative to $\sigma(z)$ is distinct from CKKS arithmetic noise.
+
+The CSP aligns label ciphertexts from $L_{\max}$ to $L_{\mathrm{err}}$ via $b_y = L_{\max} - L_{\mathrm{err}}$ level burns to obtain $\Enc(y_{b,\mathrm{aligned}})$ and computes the prediction error:
+\begin{equation}
+ \Enc(e_b) = \Enc(P_d(z_b)) - \Enc(y_{b,\mathrm{aligned}}).
+\end{equation}
+Before high-fanout gradient computation, the circuit selects the gradient-entry level $L_{\mathrm{grad}}$:
+\begin{itemize}
+  \item \textbf{Condition~A}: $\Enc(e_b)$ enters gradient multiplication directly at $L_{\mathrm{grad}} = L_{\mathrm{err}}$.
+  \item \textbf{Condition~B}: $\Enc(e_b)$ steps down by $r \ge 1$ additional level(s) to $L_{\mathrm{grad}} = L_{\mathrm{err}} - r$ prior to gradient multiplication (via $\operatorname{MS}$, or identity $\times 1.0$ + $\operatorname{RS}$), subject to $L_{\mathrm{grad}} \ge 2$ so output gradients retain at least one active prime ($L_1$).
+\end{itemize}
+Feature columns $\Enc(X_{j,b})$ are aligned from $L_{\max}$ to $L_{\mathrm{grad}}$ via $b_X = L_{\max} - L_{\mathrm{grad}}$ burns. Each batch gradient scalar $\Enc(g_{j,b})$ is then computed by multiplying error and aligned feature (with relinearization and rescaling immediately dropping the product to $L_{\mathrm{grad}}-1$) followed by $\log_2 S$ Galois-rotation slot summations ($\operatorname{slot\_sum}$) at $L_{\mathrm{grad}}-1$:
+\begin{equation}
+ \Enc(g_{j,b}) = \operatorname{slot\_sum}\!\left(\Enc(e_b) \times_{\mathrm{ct}} \Enc(X_{j,b})\right).
+\end{equation}
+
+The trusted client decrypts the $B \times D$ returned ciphertexts at $L_{\mathrm{grad}}-1$ using $sk$ to recover batch gradient sums $\mathbf{g}_{t,b} \in \mathbb{R}^D$, aggregates all batches, and divides by exact training count $N$:
+\begin{equation}
+ \mathbf{g}_{\mathrm{unreg},t} = \frac{1}{N}\sum_{b=1}^{B}\mathbf{g}_{t,b}.
+\end{equation}
+
+\smallskip
+\noindent\textbf{Remark 1 (Zero-Padded Slot Invariance).}
+\emph{Although trailing zero-padded slots $k$ in batch $B$ produce $z_k = 0$ and non-zero polynomial intercept $e_k = P_d(0) = c_0 \neq 0$, multiplying by zero-padded feature slots yields $e_k \cdot x_{k,j} = c_0 \cdot 0 = 0$. Trailing zero-padding therefore contributes zero bias to $\operatorname{slot\_sum}$, so exact normalization by $N$ holds without multiplicative masking.}
+\smallskip
+
+Locally on the client, $L_2$ weight decay ($\lambda > 0$), global Euclidean norm clipping (threshold $C > 0$), and full-batch gradient descent ($\eta > 0$) update $\mathbf{w}_t$:
+\begin{align}
+ \mathbf{g}_t &= \mathbf{g}_{\mathrm{unreg},t} + \lambda\mathbf{w}_t, \\
+ \bar{\mathbf{g}}_t &= \mathbf{g}_t \cdot \min\!\left(1, \frac{C}{\|\mathbf{g}_t\|_2}\right), \\
+ \mathbf{w}_{t+1} &= \mathbf{w}_t - \eta\bar{\mathbf{g}}_t.
+\end{align}
+Because batch gradients are decrypted on the client before updating weights, the protocol implements CKKS-assisted privacy-preserving training rather than ciphertext-only training. Algorithm~\ref{alg:protocol} summarizes the per-epoch client--cloud loop.
+
+\begin{algorithm}[!t]
+\caption{Per-Epoch Client--Cloud Encrypted Training Protocol}
+\label{alg:protocol}
+\begin{algorithmic}[1]
+\Require Encrypted data $\{\Enc(X_{j,b}), \Enc(y_b)\}$ at $L_{\max}$, weights $\mathbf{w}_0$, selected plan $\mathcal{S}^\star$ (entry level $L_{\mathrm{grad}}$, alignment strategy), epochs $E$
+\Ensure Trained model weights $\mathbf{w}_E$ on client
+\If{$\mathcal{S}^\star$ uses cached alignment} \Comment{One-time CSP setup}
+  \State CSP aligns each $\Enc(X_{j,b}) \to L_{\mathrm{grad}}$ via $b_X$ burns; store in RAM
+\EndIf
+\For{$t = 0, \dots, E-1$}
+  \State \textbf{Client:} Encrypt broadcast weights $\Enc(w_{t,j})$ at $L_{\max}$; send to CSP
+  \For{$b = 1, \dots, B$ on CSP}
+    \State Compute $\Enc(z_b) = \sum_{j=1}^D \Enc(X_{j,b}) \times_{\mathrm{ct}} \Enc(w_{t,j})$ \Comment{$L_{\max} \to L_{\max}-1$}
+    \State Evaluate monomial $P_d(z_b)$ \Comment{Drops to $L_{\mathrm{err}}$}
+    \State Align $\Enc(y_b) \to L_{\mathrm{err}}$; form $\Enc(e_b) = \Enc(P_d(z_b)) - \Enc(y_{b,\mathrm{aligned}})$
+    \If{$L_{\mathrm{grad}} < L_{\mathrm{err}}$ (Condition~B)}
+      \State Step down $\Enc(e_b)$ by $r$ levels to $L_{\mathrm{grad}}$
+    \EndIf
+    \State Obtain $\Enc(X_{j,b}^{\mathrm{alg}})$ from RAM cache or align on the fly ($b_X$ burns)
+    \For{$j = 1, \dots, D$}
+      \State $\Enc(g_{j,b}) = \operatorname{slot\_sum}(\Enc(e_b) \times_{\mathrm{ct}} \Enc(X_{j,b}^{\mathrm{alg}}))$ \Comment{At $L_{\mathrm{grad}} \to L_{\mathrm{grad}}-1$}
+    \EndFor
+  \EndFor
+  \State \textbf{Client:} Decrypt $\{\Enc(g_{j,b})\}$, compute $\mathbf{g}_{\mathrm{unreg},t} = \frac{1}{N}\sum_{b=1}^B \mathbf{g}_{t,b}$
+  \State \textbf{Client:} Regularize $\mathbf{g}_t$, clip $\|\mathbf{g}_t\|_2$ at $C$, update $\mathbf{w}_{t+1} \gets \mathbf{w}_t - \eta\bar{\mathbf{g}}_t$ via full-batch GD
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+Table~\ref{tab:op_counts} details the exact homomorphic operation counts and active levels across each stage and plan for a degree-3 activation ($d_{\mathrm{poly}}=3, b_y=4$). Specifically, caching removes $b_X BD$ epoch-level plaintext multiplications and rescalings, while Condition~B shifts all $BD$ gradient multiplications from $L_3 \to L_2$ and all $BD \log_2 S$ rotations from $L_2 \to L_1$.
+
+\begin{table*}[!t]
+\caption{Exact Homomorphic Operation Counts and Active Execution Levels per Stage and Candidate Plan (Degree-3 Monomial Circuit, $b_y=4$)}
+\label{tab:op_counts}
+\centering
+\footnotesize
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+Stage / Phase & Plan / Condition & $\mathrm{ct}\times\mathrm{ct}$ Mults & $\mathrm{ct}\times\mathrm{pt}$ Mults\textsuperscript{*} & Rescalings & Rotations & Mod.\ Switches\textsuperscript{*} & Active Level(s)\\
+\midrule
+\multicolumn{8}{@{}l@{}}{\textit{Per-stage operations (per epoch unless marked Setup)}} \\
+Forward linear $\Enc(z_b)$ & All plans & $BD$ & $0$ & $BD$ & $0$ & $0$ & $L_{\max}$ ($\to L_{\max}-1$)\\
+Monomial $P_3(z_b)$ & All plans & $2B$ & $5B$ & $7B$ & $0$ & $0$ & $L_{\max}-1$ down to $L_{\mathrm{err}}$\\
+Label align \& error $\Enc(e_b)$ & All plans & $0$ & $4B$ & $4B$ & $0$ & $0$ & $L_{\max}\text{--}L_{\mathrm{err}+1} \to L_{\mathrm{err}}$\\
+Level step-down ($r=1$) & Cond.~A / Cond.~B & $0$ / $0$ & $0$ / $B$ & $0$ / $B$ & $0$ & $0$ & --- / $L_{\mathrm{err}} \to L_{\mathrm{grad}}$\\
+Feature alignment (Setup) & A-cache / B-cache & $0$ & $4BD$ / $5BD$ & $4BD$ / $5BD$ & $0$ & $0$ & $L_{\max}\text{--}(L_{\mathrm{grad}}+1) \to L_{\mathrm{grad}}$\\
+Feature alignment (Epoch) & A-repeat / B-repeat & $0$ & $4BD$ / $5BD$ & $4BD$ / $5BD$ & $0$ & $0$ & $L_{\max}\text{--}(L_{\mathrm{grad}}+1) \to L_{\mathrm{grad}}$\\
+Gradient dot products & Cond.~A & $BD$ & $0$ & $BD$ & $BD\log_2 S$ & $0$ & Mult at $L_3$; Rot at $L_2$\\
+Gradient dot products & Cond.~B & $BD$ & $0$ & $BD$ & $BD\log_2 S$ & $0$ & Mult at $L_2$; Rot at $L_1$\\
+\midrule
+\multicolumn{8}{@{}l@{}}{\textit{End-to-end totals per plan (for $L_{\max}=7, L_{\mathrm{err}}=3, L_{\mathrm{grad}}\in\{3,2\}$)}} \\
+\textbf{A-repeat} (per epoch; setup 0) & Cond.~A, repeated & $2BD + 2B$ & $4BD + 9B$ & $6BD + 11B$ & $BD\log_2 S$ & $0$ & Grad mult $L_3$, rot $L_2$\\
+\textbf{A-cache} (per epoch; setup $4BD$) & Cond.~A, cached & $2BD + 2B$ & $9B$ & $2BD + 11B$ & $BD\log_2 S$ & $0$ & Grad mult $L_3$, rot $L_2$\\
+\textbf{B-repeat} (per epoch; setup 0) & Cond.~B, repeated & $2BD + 2B$ & $5BD + 10B$ & $7BD + 12B$ & $BD\log_2 S$ & $0$ & Grad mult $L_2$, rot $L_1$\\
+\textbf{B-cache} (per epoch; setup $5BD$) & Cond.~B, cached & $2BD + 2B$ & $10B$ & $2BD + 12B$ & $BD\log_2 S$ & $0$ & Grad mult $L_2$, rot $L_1$\\
+\bottomrule
+\multicolumn{8}{@{}l@{}}{\scriptsize \textsuperscript{*}In tensor wrappers omitting standalone CKKS modulus switching, each level burn / step-down is implemented as a $\mathrm{ct}\times\mathrm{pt}$ ($\times 1.0$) + rescale rather than a native mod-switch.}
+\end{tabular}
+\end{table*}
+
+\subsection{Workload-Aware Cost Model and Planner}
+Crossing gradient-entry level (Condition~A at $L_{\mathrm{err}}$ vs.\ Condition~B at $L_{\mathrm{err}}-r$) with alignment strategy (\emph{repeated} every epoch vs.\ \emph{cached} in server RAM at setup) produces four plans. Cached feature memory $M_{\mathrm{cache}}(\mathcal{S})$ scales linearly with batches, features, ring dimension, and stored active primes:
+\begin{equation}
+ M_{\mathrm{cache}}(\mathcal{S}) \propto B \cdot D \cdot N_{\mathrm{poly}} \cdot L_{\mathrm{grad}}(\mathcal{S}).
+\end{equation}
+
+To predict cumulative training time across plans without running trials, an analytical cost model sums eight profiled stages per epoch under worker context $\kappa \in \{\mathrm{persistent}, \mathrm{fresh}\}$ (warm persistent worker vs.\ cold subprocess):
+\begin{equation}
+\begin{split}
+ \widehat{T}_{\mathrm{epoch}}(\mathcal{S}, t, \kappa) &= T_{\mathrm{wenc}} + T_{\mathrm{fwd}} + T_{\mathrm{poly}} + T_{\mathrm{err}} \\
+ &\quad + T_{\mathrm{ladj}}(\mathcal{S}) + T_{\mathrm{align}}(\mathcal{S}, t) + T_{\mathrm{grad}}(\mathcal{S}) + T_{\mathrm{dec}}(\mathcal{S}).
+\end{split}
+\end{equation}
+These stages represent weight encryption ($T_{\mathrm{wenc}}$), linear forward pass ($T_{\mathrm{fwd}}$), monomial polynomial evaluation ($T_{\mathrm{poly}}$), error computation ($T_{\mathrm{err}}$), Condition-B level adjustment ($T_{\mathrm{ladj}}$), feature alignment ($T_{\mathrm{align}}$), gradient dot products ($T_{\mathrm{grad}}$), and client decryption with GD update ($T_{\mathrm{dec}}$). Adding the one-time setup time $T_{\mathrm{setup}}(\mathcal{S}, \kappa)$ gives cumulative training time over $E$ epochs:
+\begin{equation}
+ \widehat{T}_{\mathrm{total}}(\mathcal{S}, E, \kappa) = T_{\mathrm{setup}}(\mathcal{S}, \kappa) + \sum_{t=1}^{E} \widehat{T}_{\mathrm{epoch}}(\mathcal{S}, t, \kappa),
+\end{equation}
+where $T_{\mathrm{setup}} = 0$ for repeated plans and $T_{\mathrm{align}}(\mathcal{S}, t) = 0$ for cached plans over Epochs~$1,\dots,E$. Algorithm~\ref{alg:planner} filters candidate plans for modulus depth and RAM budget ($M_{\mathrm{cache}}(\mathcal{S}) \le M_{\mathrm{budget}}$), then picks the plan with minimum $\widehat{T}_{\mathrm{total}}(\mathcal{S}, E, \kappa)$. If caching fails to beat repeated alignment on predicted cumulative training time ($\widehat{T}_{\mathrm{total}}(\mathrm{cached}) \ge \widehat{T}_{\mathrm{total}}(\mathrm{repeated})$), the planner falls back to repeated alignment.
+
+\begin{algorithm}[!t]
+\caption{Operation-Profiled Schedule Planner}
+\label{alg:planner}
+\begin{algorithmic}[1]
+\Require Workload $(N, D, E)$, slot capacity $S$, memory budget $M_{\mathrm{budget}}$, context profile $\mathcal{P}_{\kappa}$, Condition-B flag
+\Ensure Selected execution plan $\mathcal{S}^{\star}$ and candidate table $\mathcal{C}$
+\State Compute batch count $B \gets \lceil N / S \rceil$; initialize $\mathcal{C} \gets \emptyset$
+\For{$\mathrm{cond} \in \{\mathrm{A}, \mathrm{B}\}$}
+  \For{$\mathrm{strat} \in \{\mathrm{repeated}, \mathrm{cached}\}$}
+    \If{$\mathrm{cond} = \mathrm{B}$ \textbf{and} Condition~B disabled or $L_{\mathrm{grad}} < 2$}
+      \State Mark $\mathcal{S}=(\mathrm{cond}, \mathrm{strat})$ infeasible; \textbf{continue}
+    \EndIf
+    \State $M_{\mathrm{req}} \gets \mathrm{EstimateCacheMB}(B, D, L_{\mathrm{grad}})$ if $\mathrm{strat}=\mathrm{cached}$ else $0$
+    \If{$M_{\mathrm{req}} > M_{\mathrm{budget}}$}
+      \State Mark $\mathcal{S}$ infeasible; \textbf{continue}
+    \EndIf
+    \State Predict $T_{\mathrm{setup}}(\mathcal{S}, \kappa)$ and $\widehat{T}_{\mathrm{epoch}}(\mathcal{S}, t, \kappa)$ from $\mathcal{P}_{\kappa}$
+    \State $\widehat{T}_{\mathrm{total}}(\mathcal{S}) \gets T_{\mathrm{setup}}(\mathcal{S}, \kappa) + \sum_{t=1}^E \widehat{T}_{\mathrm{epoch}}(\mathcal{S}, t, \kappa)$
+    \State Append feasible $\mathcal{S}$ to $\mathcal{C}$
+  \EndFor
+\EndFor
+\State $\mathcal{S}^{\star} \gets \arg\min_{\mathcal{S} \in \mathcal{C},\, \mathrm{feasible}(\mathcal{S})} \widehat{T}_{\mathrm{total}}(\mathcal{S})$
+\If{$\mathcal{S}^{\star}.\mathrm{strat} = \mathrm{cached}$ \textbf{and} $\widehat{T}_{\mathrm{total}}(\mathcal{S}^{\star}) \ge \widehat{T}_{\mathrm{total}}(\mathcal{S}_{\text{same-cond, repeat}})$}
+  \State $\mathcal{S}^{\star} \gets \mathcal{S}_{\text{same-cond, repeat}}$ \Comment{Amortization tie-break}
+\EndIf
+\State \Return $\mathcal{S}^{\star}, \mathcal{C}$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Threat Model and Security Analysis}
+\label{sec:security}
+We evaluate confidentiality under a semi-honest (honest-but-curious) single-cloud adversary model. The untrusted CSP executes the scheduled CKKS circuit faithfully while inspecting all messages transmitted in Flows~1--4 and any ciphertexts retained in server memory. The hospital client is fully trusted and never reveals the secret key $sk$, unencrypted clinical features $X$, binary labels $y$, or plaintext optimization trajectories.
+
+\subsubsection{RLWE Semantic Security and Level-Adjustment Invariance}
+All patient inputs ($\Enc(X_{j,b})$, $\Enc(y_b)$ in Flow~2), epoch weights ($\Enc(w_{t,j})$ in Flow~3), cached columns ($\tilde{X}_{j,b}$ in server RAM), and returned gradients ($\Enc(\nabla w_{t,j,b})$ in Flow~4) remain encrypted under $pk$. Encryption uses uniform ternary secrets $\{-1,0,1\}$ and discrete Gaussian error ($\sigma=3.2$). With $N_{\mathrm{poly}}=16,384$ and total modulus $\log_2(Q_7 \cdot P) = 360$~bits (300 data bits plus one 60-bit key-switching prime $P$), these parameters meet 128-bit classical ($\le 438$~bits) and 128-bit post-quantum ($\le 411$~bits) security limits~\cite{albrecht2018hestandard}. Public relinearization and Galois rotation keys ($evk$, Flow~1) rely on standard RNS-SEAL circular security. Setup caching ($L_7 \to L_3$ or $L_2$) and Condition~B step-down ($L_3 \to L_2$) project ciphertexts onto smaller modulus factors while keeping fresh RLWE randomness, terminating above valid non-zero moduli ($L_2$: $100$~bits; $L_1$: $60$~bits) with $sk$ confined to the client.
+
+\subsubsection{Information-Flow Accounting and IND-CPA\textsuperscript{D} Boundary}
+From Flows~1--4 and cache allocation, the CSP learns only public dimensions: batch count $B=\lceil N/S \rceil$ ($3$ on PTB-XL), feature count $D$ ($48$), horizon $E$ ($10$), slot capacity $S=8,192$, selected plan identity, and per-flow ciphertext bit-widths. Trailing unused slots in Batch~3 ($7,492$ slots) hold encrypted zeros indistinguishable from valid records under IND-CPA, hiding per-record values and tighter sample counts within the interval $((B-1)S, BS]$. Under Li and Micciancio~\cite{li2021security}, IND-CPA CKKS risks key recovery (IND-CPA$^D$) if an adversary observes decrypted plaintexts alongside ciphertexts. Because hospital gradient decryption in Flow~4 stays internal and plaintexts $\nabla\mathbf{w}_t$ never return to the server, the CSP cannot mount IND-CPA$^D$ key recovery.
+
+\subsubsection{Security Scope Boundaries}
+This client-assisted design protects outsourced training confidentiality from a single semi-honest cloud provider. Defenses against malicious CSP deviation (requiring verifiable HE proofs or authenticated transcripts), network timing side channels, and membership-inference leakage from downstream model publication (requiring differential privacy) lie outside the protocol scope and must be composed at deployment time if threat requirements escalate.
+
+%% ---------------------------------------------------------------
+\section{Experiments and Results}
+\label{sec:results}
+%% ---------------------------------------------------------------
+This section details the concrete datasets, preprocessing, cryptographic and model parameters, software/hardware tools, evaluation metrics, and empirical findings organized by research question.
+
+\subsection{Dataset and Preprocessing}
+Experiments were evaluated on PTB-XL v1.0.3~\cite{wagner2020ptbxl}, comprising 21,799 10-second 12-lead clinical ECG recordings sampled at 100~Hz (1,000 samples per lead across leads I, II, III, aVR, aVL, aVF, V1--V6). After excluding 411 records lacking mapped SCP diagnostic superclasses, 21,388 eligible records remained (0 waveform read failures). Under our project-specific binary screening convention, a record was labelled Normal (class~0) only if all mapped diagnostic statements were strictly \texttt{NORM}, and Abnormal (class~1) whenever any non-\texttt{NORM} superclass appeared (including mixed annotations). This binary formulation is study-specific and is not an official PTB-XL benchmark endpoint. We preserved PTB-XL's official patient-stratified folds across training, validation, and locked test splits with verified zero cross-split patient overlap, as summarized in Table~\ref{tab:splits}.
+
+\begin{table}[!htbp]
+\caption{PTB-XL Stratified Splits and Patient-Disjoint Counts Used in This Study}
+\label{tab:splits}
+\centering
+\footnotesize
+\begin{tabular}{lrrrrr}
+\toprule
+Split & Folds & Records & Normal & Abnormal & Patients\\
+\midrule
+Training   & 1--8 & 17,084 & 7,243 & 9,841 & 14,823\\
+Validation & 9    &  2,146 &   914 & 1,232 &  1,917\\
+Test       & 10   &  2,158 &   912 & 1,246 &  1,877\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+To isolate how feature extraction and input representation affect encrypted stability and accuracy on the same cohort, we constructed three PTB-XL views over the identical 21,388 eligible records and Table~\ref{tab:splits} partitions (summarized in Table~\ref{tab:ptbxl_views}):
+\begin{enumerate}
+  \item \emph{PTB-XL Raw Uncentered (48 features)}: extracts per-lead mean, population standard deviation ($\mathrm{ddof}=0$), minimum, and maximum directly from 100~Hz waveforms, standardized via a Folds~1--8 \texttt{StandardScaler}. New observation: baseline drift in record ECG~6816 (Fold~9, Lead~V4 mean $-9.87$~mV, standardized $-836.88$) caused outlier logits ($z \approx 112.10$ with intercept, $111.51$ without intercept, and $60.12$ in bias-free range-control L-BFGS), triggering cubic $P_3(z)$ divergence and limiting converged plaintext L-BFGS Fold-10 ROC-AUC to $0.7463$.
+  \item \emph{PTB-XL Median-Centered (48 features, primary encrypted set)}: subtracts each lead's within-record median before extracting the identical 48 statistics and Folds~1--8 \texttt{StandardScaler}. New observation: median centering reduced Fold-9 peak range-control logit from $60.12$ to $7.65$ (lifting L-BFGS range-control Fold-9 ROC-AUC from $0.7704$ to $0.8247$), bounded all 120 encrypted validation epochs within $|z| \le 4.38$, and lifted Fold-10 ROC-AUC to $0.7670$ under 10-epoch CKKS-LR (and $0.8051$ under converged L-BFGS).
+  \item \emph{PTB-XL Raw Waveforms ($12 \times 1{,}000$, HDF5)}: exports identical 100~Hz waveforms and binary labels without augmentation, standardized per lead using Fold~1--8 statistics for the same-split raw-waveform neural control in Section~\ref{sec:comparison}.
+\end{enumerate}
+
+\begin{table*}[!t]
+\caption{Evaluated PTB-XL Feature and Waveform Representations Across Identical Patient-Disjoint Splits ($N=21{,}388$)}
+\label{tab:ptbxl_views}
+\centering
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+PTB-XL View & Features / Shape & Fit Split Scaling & Peak Val.\ $|z|$ Behavior & Fold-10 Test AUC\\
+\midrule
+Uncentered 48-feat. & $48$ tabular & Folds 1--8 \texttt{StandardScaler} & Outlier $z \approx 112.10$ (ECG~6816) & 0.7463 (L-BFGS)\\
+Median-centered 48-feat. & $48$ tabular & Folds 1--8 \texttt{StandardScaler} & Bounded $|z| \le 4.38$ (all 120 ep.) & 0.7670 (CKKS) / 0.8051 (L-BFGS)\\
+Raw 12-lead waveforms & $12 \times 1{,}000$ & Folds 1--8 per-lead z-score & Exact ReLU/CNN (no $P_3$ bound) & 0.8977 (ECGConv1D)\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Configuration, Tools, and Experimental Protocol}
+All experiments ran on a single consumer laptop host (ASUS VivoBook~M1603QA) with an AMD Ryzen~7 5800HS mobile processor (8 physical / 16 logical cores, 16~GB RAM, no GPU) running Windows~11. Detailed CPU stepping, clock limits, and OS build numbers appear in Appendix~\ref{app:platform_details}. All runs used pinned versions: Python~3.13.5, TenSEAL~0.3.17~\cite{benaissa2021tenseal} bundling Microsoft SEAL~4.3.3~\cite{microsoftseal}, NumPy~2.3.4, Pandas~2.3.3, SciPy~1.16.2, scikit-learn~1.7.2, and PyTorch~2.14.1+cpu.
+
+Windows operated under its default \texttt{Balanced} power plan without frequency pinning, and \texttt{OMP\_NUM\_THREADS} and \texttt{MKL\_NUM\_THREADS} stayed unset at system defaults. Upon context creation, TenSEAL~0.3.17 initializes an internal C++ \texttt{ThreadPool} sized to \texttt{hardware\_concurrency()} (16 threads) with \texttt{auto\_relin}, \texttt{auto\_rescale}, and \texttt{auto\_mod\_switch} enabled. For primitive microbenchmarking, each operation and level ran 5~warm-up repetitions followed by 30~measured repetitions in the persistent worker, and 5~independent subprocesses of 6~measured repetitions each in the fresh worker. Neither microbenchmarking nor the 12-run training grid randomized execution order: primitives ran sequentially by family in descending level order ($L_7 \to L_1$), while the 4~plans $\times$ 3~seeds grid ran in deterministic order (seed outer loop; \texttt{A-repeat}, \texttt{A-cache}, \texttt{B-repeat}, \texttt{B-cache} inner loop).
+
+Table~\ref{tab:ckks} lists the fixed CKKS configuration ($360 \le 411 \le 438$~bits). With $N=17,084$ and $S=8,192$, training samples span $B=3$ SIMD batches of 8,192, 8,192, and 700 valid records (leaving 7,492 zero-padded slots in Batch~3). Setup uploads 147 ciphertexts (144 features + 3 labels) plus $\{pk, evk\}$; each epoch uploads 48 broadcast weight ciphertexts and downloads 144 batch-gradient ciphertexts. Model, optimization, and execution settings are detailed in Table~\ref{tab:settings}.
+
+\begin{table}[!t]
+\caption{Fixed CKKS Cryptographic Parameters and Security Compliance}
+\label{tab:ckks}
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{ll}
+\toprule
+Parameter & Configured Value\\
+\midrule
+Polynomial modulus degree & $N_{\mathrm{poly}}=16,384$\\
+Coefficient moduli & $[60,40,40,40,40,40,40,60]$ bits\\
+Total configured bit-length & 360 bits (including special prime $P$)\\
+Fresh data primes & 7 active ($q_0,\dots,q_6$, 300 data bits)\\
+Special key-switching prime & 1 reserved ($P=q_7$, 60 bits)\\
+Global scale factor & $\Delta=2^{40}$\\
+SIMD slot capacity & $S=8,192$\\
+Secret / error distribution & Uniform ternary $\{-1,0,1\}$ / Discrete Gaussian ($\sigma=3.2$)\\
+HE Standard compliance~\cite{albrecht2018hestandard} & 128-bit classical ($\le 438$~bits) and quantum ($\le 411$~bits)\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[!t]
+\caption{Model, Training, System, and Memory Budget Settings}
+\label{tab:settings}
+\centering
+\footnotesize
+\begin{tabular}{@{}p{2.85cm}p{5.45cm}@{}}
+\toprule
+Setting & Value / Configuration\\
+\midrule
+Model formulation & Bias-free linear predictor ($D=48$, no intercept)\\
+Polynomial $P_3(z)$ & $0.5 + 0.15012z - 0.001593z^3$ ($[-8,8]$ Chebyshev~\cite{kim2018approx})\\
+Weight initialization & Uniform $w_{0,j} \sim \mathcal{U}(-0.05, 0.05)$, seeds $\{42, 123, 2026\}$\\
+Optimizer & Client plaintext full-batch GD: $\eta=0.05$, $\lambda=0.01$, $C=1.0$\\
+Epochs / Early stop & $E=10$ (patience 2 after ep.\ 5, $\Delta\mathrm{AUC}<0.001$; unused)\\
+Safety bounds & Grad tolerance $\varepsilon_{\max}=10^{-4}$; validation $|z|\le 6.0$\\
+Memory budget $M_{\mathrm{budget}}$ & 2,048~MB (planner RAM limit)\\
+Hardware / Software & Ryzen~7 5800HS laptop (8C/16T), Python~3.13.5, TenSEAL~0.3.17 / SEAL~4.3.3\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Throughout, level $L_k$ denotes a ciphertext with $k$ active RNS data primes ($q_0, \dots, q_{k-1}$); the corresponding Microsoft SEAL \texttt{chain\_index} ($k-1$) and bit-widths ($20+40k$~bits) are tabulated in Appendix~\ref{app:seal_mapping}. Inside the circuit, $P_3(z)=0.5+0.15012z-0.001593z^3$~\cite{kim2018approx} is evaluated in the monomial basis ($z^2$ at $L_5$, $z^3$ at $L_4$, scaled cubic and linear terms summed with $0.5$ at $L_3$). Because TenSEAL does not expose \texttt{mod\_switch\_to\_next} for CKKS vectors, Condition~B advances $\Enc(e)$ from $L_3$ to $L_2$ via \texttt{enc\_err * 1.0} (triggering \texttt{multiply\_plain} + \texttt{rescale\_to\_next}), summarized alongside Condition~A in Table~\ref{tab:levels}. Table~\ref{tab:schedules} defines the four candidate plans. Using $2 \cdot B \cdot D \cdot N_{\mathrm{poly}} \cdot k \cdot 8$~bytes, both exact active RNS payload size and the planner's RAM estimator count $k$ active primes, yielding 108~MB (A-cache, $k=3$) and 72~MB (B-cache, $k=2$).
+
+\begin{table}[!t]
+\caption{Ciphertext Modulus Level Progression ($L_k = k$ Active Primes) Across Circuit Stages}
+\label{tab:levels}
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Circuit Stage & \multicolumn{2}{c}{Condition A} & \multicolumn{2}{c}{Condition B}\\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+& Input Level & Output Level & Input Level & Output Level\\
+\midrule
+Fresh inputs ($X, y, \mathbf{w}$) & --- & $L_7$ & --- & $L_7$\\
+Linear predictor $\Enc(z)$ & $L_7$ & $L_6$ & $L_7$ & $L_6$\\
+Polynomial $P_3(z)$ (monomial) & $L_6$ & $L_3$ & $L_6$ & $L_3$\\
+Label alignment & $L_7$ & $L_3$ & $L_7$ & $L_3$\\
+Prediction error $\Enc(e)$ & $L_3$ & $L_3$ & $L_3$ & $L_3$\\
+Level adjustment (\texttt{enc\_err * 1.0}) & --- (skipped) & $L_3$ & $L_3$ & $L_2$\\
+Feature alignment & $L_7$ & $L_3$ & $L_7$ & $L_2$\\
+Gradient dot products\textsuperscript{*} & $L_3$ & $L_2$ & $L_2$ & $L_1$\\
+Decryption at client & $L_2$ & plaintext & $L_1$ & plaintext\\
+\bottomrule
+\multicolumn{5}{@{}l@{}}{\scriptsize \textsuperscript{*}Multiplication enters at Input Level ($L_3$ in A, $L_2$ in B); $\operatorname{slot\_sum}$ rotations run at Output Level ($L_2$ in A, $L_1$ in B).}
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[!t]
+\caption{Candidate Execution Plans Evaluated}
+\label{tab:schedules}
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llccc}
+\toprule
+Plan & Grad Entry & Burns ($b_X$) & Cache & Cache RAM ($k$ primes)\\
+\midrule
+A-repeat & Level 3 ($L_3$) & 4 / epoch & No  & 0~MB\\
+A-cache  & Level 3 ($L_3$) & 4 (setup) & Yes & 108~MB\\
+B-repeat & Level 2 ($L_2$) & 5 / epoch & No  & 0~MB\\
+B-cache  & Level 2 ($L_2$) & 5 (setup) & Yes & 72~MB\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+The matched evaluation grid crossed all 4 plans $\times$ 3 seeds ($42, 123, 2026$) $\times$ 10 planned epochs (12 runs, 120 epochs, 360 batches), with A-repeat as the unoptimized baseline. Data, context, and hyperparameters stayed fixed across all runs. We also microbenchmarked primitives in persistent and fresh subprocess contexts (30 repetitions each), modeled horizons $E\in\{1,3,5,10\}$, and ran a prospective 3-epoch Seed-42 pilot. All 12 runs completed all 10 planned epochs without early stopping.
+
+\subsection{Evaluation Metrics}
+Validation quality on Fold~9 ($N_{\mathrm{val}}=2,146$) used exact-sigmoid probabilities $\hat{p}_i = \sigma(\mathbf{x}_i^{\mathsf T}\mathbf{w}_t)$ for accuracy $\mathrm{Acc} = (\mathrm{TP}+\mathrm{TN})/N_{\mathrm{val}}$ (with true positives $\mathrm{TP}$ and true negatives $\mathrm{TN}$) and ROC-AUC. Homomorphic gradient error each epoch compared the decrypted pre-clipping regularized vector $\mathbf{g}_{\mathrm{CKKS}}$ against its double-precision plaintext polynomial reference $\mathbf{g}_{\mathrm{pt}}$ via maximum absolute deviation:
+\begin{equation}
+ \varepsilon_{\mathrm{grad,HE}} = \|\mathbf{g}_{\mathrm{CKKS}} - \mathbf{g}_{\mathrm{pt}}\|_{\infty}.
+\end{equation}
+For plan $\mathcal{S}$ and seed $s$, cumulative training time summed one-time setup time and all epoch durations: $T_{\mathrm{cum}}(\mathcal{S}, s) = T_{\mathrm{setup}}(\mathcal{S}, s) + \sum_{t=1}^{E} T_{\mathrm{epoch}}(\mathcal{S}, s, t)$. Pairwise speedups report the seed-matched mean ratio $\bar{R} = \frac{1}{|S|}\sum_s T_{\mathrm{cum}}(\mathcal{S}_1, s)/T_{\mathrm{cum}}(\mathcal{S}_2, s)$ and the ratio of aggregate means $R_{\mathrm{agg}} = \bar{T}_{\mathrm{cum}}(\mathcal{S}_1)/\bar{T}_{\mathrm{cum}}(\mathcal{S}_2)$. Across Section~\ref{sec:results}, repeated-run dispersion ($n=3$ seeds, $n=5$ grid repetitions, or $n=30$ primitive repetitions) uses two-sided 95\% Student-$t$ CIs ($\bar{x} \pm t_{0.975,n-1} s/\sqrt{n}$), with runtimes, speedups, and percentage errors rounded to two decimal places. Cost-model fidelity was evaluated across the 4~PTB-XL plans and a pre-registered 48-plan held-out boundary grid (8~workloads spanning $N\in\{8{,}192,8{,}193,16{,}384,16{,}385\}\times D\in\{12,48\}$ across Conditions~A/B/C and repeated/cached alignment, 5~repetitions each). We measured mean absolute percentage error (MAPE), coefficient of determination $R^2$, Spearman rank correlation $\rho$, and empirical decision regret $(T_{\mathrm{cum}}(\mathcal{S}^{\star}) - \min_{\mathcal{S}} T_{\mathrm{cum}}(\mathcal{S}))/\min_{\mathcal{S}} T_{\mathrm{cum}}(\mathcal{S})$.
+
+\subsection{RQ1: Modulus-Level Step-Down Savings and Numerical Fidelity}
+Fig.~\ref{fig:latency_vs_level} isolates the primitive-level speedup behind Condition~B, while Fig.~\ref{fig:epoch_breakdown} breaks down mean epoch duration across all eight pipeline stages.
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig4_latency_vs_level_v3.png}
+\caption{CKKS operation latency across active RNS modulus levels under persistent and fresh execution contexts: (a) ciphertext multiplication plus rescaling; (b) gradient dot product.}
+\label{fig:latency_vs_level}
+\end{figure*}
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.82\textwidth]{fig3_epoch_breakdown_v3.png}
+\caption{Mean per-epoch duration breakdown across the eight pipeline stages (averaged over 3~seeds $\times$ 10~epochs per plan).}
+\label{fig:epoch_breakdown}
+\end{figure*}
+
+In isolated microbenchmarks ($n=30$), persistent-worker \texttt{ct\_ct\_mul\_rescale} latency decreased monotonically with active prime count from 20.38~ms (95\% CI $[19.76, 20.99]$) at $L_7$ to 3.97~ms (95\% CI $[3.84, 4.10]$) at $L_2$ (Fig.~\ref{fig:latency_vs_level}(a)). Composite gradient dot-product latency dropped from 43.67~ms (95\% CI $[42.66, 44.67]$) at $L_3$ to 22.43~ms (95\% CI $[22.27, 22.60]$) at $L_2$, giving a 1.95x isolated speedup (1.86x in fresh subprocesses, from 42.54~ms $[42.26, 42.83]$ to 22.88~ms $[22.29, 23.47]$; Fig.~\ref{fig:latency_vs_level}(b)). In full PTB-XL training (Table~\ref{tab:runtime}, Fig.~\ref{fig:epoch_breakdown}), Condition~B reduced per-epoch gradient time from 7.07~s (95\% CI $[5.21, 8.93]$) in A-repeat to 4.12~s (95\% CI $[2.54, 5.71]$) in B-repeat (mean speedup 1.75x, 95\% CI $[0.77, 2.74]$). Under caching, it fell from 7.58~s (95\% CI $[6.36, 8.80]$) in A-cache to 3.85~s (95\% CI $[3.26, 4.44]$) in B-cache (mean speedup 1.97x, 95\% CI $[1.67, 2.27]$). On cumulative training time (Table~\ref{tab:speedups}), Condition~B achieved a 1.21x speedup (95\% CI $[0.53, 1.89]$) with repeated alignment and 1.47x (95\% CI $[1.24, 1.70]$) with cached alignment.
+
+Fig.~\ref{fig:convergence} confirms that stepping down to $L_2$ preserved convergence and numerical accuracy.
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig1_convergence_v3.png}
+\caption{Validation trajectory and gradient numerical fidelity over 10 epochs (Seed~42, B-cache): (a) validation ROC-AUC and accuracy; (b) maximum absolute gradient error against plaintext reference below tolerance.}
+\label{fig:convergence}
+\end{figure*}
+On Seed~42 (B-cache), validation ROC-AUC rose from 0.6160 at Epoch~1 to 0.7899 at Epoch~10, and accuracy improved from 0.5834 to 0.7022 (Fig.~\ref{fig:convergence}(a)). Coordinate-wise maximum gradient error versus the double-precision plaintext polynomial reference measured $6.87\times 10^{-6}$ at Epoch~1 and $4.33\times 10^{-6}$ at Epoch~10 (Fig.~\ref{fig:convergence}(b)). Across all 120 epochs in the 12-run grid, maximum gradient error remained at most $7.28\times 10^{-6}$ (B-cache, Seed~2026, Epoch~1), well below the $1.0\times 10^{-4}$ tolerance. Validation logits stayed within $|z| \le 4.3792$ across all 120 epochs, with at most 1 of 2,146 outputs falling outside $[0, 1]$ at Epoch~10. Separating cryptographic drift ($\le 7.28\times 10^{-6}$ vs.\ $P_3$) from polynomial approximation error relative to exact $\sigma(z)$, 99.96\% (17,077/17,084) of training logits on final CKKS weights fell inside $[-8, 8]$. Across all training samples, mean activation error against exact $\sigma(z)$ was 0.0302 (max 30.6293 on extreme tail logits; unclipped polynomial gradient error reached 0.1932 max, 0.0344 mean, and 0.3205 $\ell_2$).
+
+\subsection{RQ2: Amortization and Runtime Gains of Alignment Caching}
+Fig.~\ref{fig:cumulative_time} and Tables~\ref{tab:runtime}--\ref{tab:speedups} quantify cumulative training time savings from caching static aligned feature columns.
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig2_cumulative_time_v3.png}
+\caption{Cumulative training time (10 epochs) across all four plans and three matched seeds (labels rounded to nearest second).}
+\label{fig:cumulative_time}
+\end{figure}
+
+\begin{table*}[!t]
+\caption{Plan-Level Runtime Summary Across Three Matched Seeds (Mean and Two-Sided 95\% $t$-CI, $\mathrm{df}=2$)}
+\label{tab:runtime}
+\centering
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Plan & Grad Entry & Cumulative Training Time (s) & Mean Epoch (s) & Mean Gradient (s)\\
+\midrule
+A-repeat & Level 3 ($L_3$) & 136.07 $[100.54, 171.60]$ & 13.61 $[10.05, 17.16]$ & 7.07 $[5.21, 8.93]$\\
+A-cache  & Level 3 ($L_3$) & 126.29 $[107.81, 144.77]$ & 12.41 $[10.62, 14.19]$ & 7.58 $[6.36, 8.80]$\\
+B-repeat & Level 2 ($L_2$) & 115.10 $[70.62, 159.59]$  & 11.51 $[7.06, 15.96]$  & 4.12 $[2.54, 5.71]$\\
+B-cache  & Level 2 ($L_2$) & \textbf{86.11} $[73.68, 98.54]$ & \textbf{8.37} $[7.19, 9.55]$ & \textbf{3.85} $[3.26, 4.44]$\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[!t]
+\caption{Seed-Matched Pairwise Speedup Ratios Across Matched Seeds (Mean and 95\% $t$-CI, $\mathrm{df}=2$)}
+\label{tab:speedups}
+\centering
+\footnotesize
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Comparison & Seed 42 & Seed 123 & Seed 2026 & Seed-Matched Mean (95\% CI) & Ratio of Aggregate Means\\
+\midrule
+A-repeat / B-repeat & 0.90 & 1.42 & 1.30 & 1.21 $[0.53, 1.89]$ & 1.18\\
+A-cache / B-cache   & 1.42 & 1.57 & 1.41 & 1.47 $[1.24, 1.70]$ & 1.47\\
+A-repeat / A-cache  & 0.94 & 1.16 & 1.15 & 1.08 $[0.77, 1.39]$ & 1.08\\
+B-repeat / B-cache  & 1.48 & 1.28 & 1.24 & 1.33 $[1.02, 1.65]$ & 1.34\\
+\textbf{A-repeat / B-cache} & \textbf{1.33} & \textbf{1.82} & \textbf{1.62} & \textbf{1.59} $[0.98, 2.20]$ & \textbf{1.58}\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Precomputing aligned feature ciphertexts incurred a one-time setup time of 2.42~s (95\% CI $[1.81, 3.03]$) for B-cache and 2.22~s (95\% CI $[0.57, 3.88]$) for A-cache. This eliminated per-epoch feature alignment (2.55~s/epoch in B-repeat and 1.98~s/epoch in A-repeat down to 0.00~s across Epochs~1--10; Fig.~\ref{fig:epoch_breakdown}). Caching alone accelerated training by 1.08x (95\% CI $[0.77, 1.39]$) under Condition~A and 1.33x (95\% CI $[1.02, 1.65]$) under Condition~B. Combining Condition~B with caching (B-cache) achieved the fastest runtime on every seed (91.88~s, 82.98~s, and 83.47~s). Its 86.11~s mean cumulative training time (95\% CI $[73.68, 98.54]$) vs.\ 136.07~s (95\% CI $[100.54, 171.60]$) for A-repeat represents a 36.72\% reduction and a 1.59x mean speedup (95\% CI $[0.98, 2.20]$; aggregate mean ratio 1.58x). Across the 8 pre-registered boundary workloads, empirical caching break-even occurred between 0.99 and 1.04 epochs, confirming net savings for every horizon $E \ge 2$. Furthermore, all four plans produced identical 3-seed Fold-9 validation scores (ROC-AUC 0.7842, 95\% CI $[0.7717, 0.7967]$; accuracy 0.6990, 95\% CI $[0.6902, 0.7077]$; cross-condition ROC-AUC divergence below $3\times 10^{-7}$).
+
+\subsection{RQ3: Cost-Model Predictive Fidelity and Planner Decision Map}
+Fig.~\ref{fig:predicted_vs_measured} evaluates cost-model accuracy across all 52 multi-repetition plans (the 48 boundary plans plus the 4 PTB-XL 10-epoch plans) against the $y=x$ line. Fig.~\ref{fig:decision_map} maps selected plans across horizon $E$ and memory budget $M_{\mathrm{budget}}$.
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig5_predicted_vs_measured_v3.png}
+\caption{Analytical cost-model predicted versus measured cumulative training times across 52 multi-repetition plans (48 boundary grid plans, $n=5$; 4 PTB-XL plans, $n=3$) with 95\% $t$-CI bars and $y=x$ reference.}
+\label{fig:predicted_vs_measured}
+\end{figure}
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig6_decision_map_v3.png}
+\caption{Planner selection behavior on PTB-XL ($N=17{,}084, D=48, B=3$): (a) decision map over epoch horizon $E$ and memory budget $M_{\mathrm{budget}}$; (b) predicted cumulative training time curves versus measured pilot ($E=3$) and 10-epoch runtimes with 95\% CIs.}
+\label{fig:decision_map}
+\end{figure*}
+
+On the 4 PTB-XL 10-epoch plans, the analytical cost model predicted 121.29~s (A-repeat), 105.78~s (A-cache), 91.81~s (B-repeat), and 74.22~s (B-cache). Unmodeled Python object allocation and loop overhead caused systematic under-prediction (mean per-run MAPE: 10.21\%, 16.04\%, 19.04\%, and 13.62\%, respectively). On the 3-epoch Seed-42 pilot, the model attained 4.84\% MAPE (24.84~s measured vs.\ 23.63~s predicted). Across all 52 plans (Fig.~\ref{fig:predicted_vs_measured}), the model achieved 16.78\% mean MAPE (16.95\% on the 48 boundary plans, max 22.02\%), $R^2 = 0.92$, and $\rho = 0.998$ ($\rho = 1.000$ on the 4 PTB-XL plans). Because under-prediction remained monotonic, the planner selected B-cache at $E=10$ and achieved 0.00\% empirical decision regret across all 3 PTB-XL seeds and all 8 held-out boundary workloads. In Fig.~\ref{fig:decision_map}, the planner chooses B-repeat at $E=1$ (9.18~s predicted) or when $M_{\mathrm{budget}} < 72$~MB. When $M_{\mathrm{budget}} \ge 72$~MB, it transitions to B-cache for every horizon $E \ge 2$ (23.63~s, 38.09~s, and 74.22~s predicted at $E=3, 5, 10$).
+
+\subsection{RQ4 Summary: Post-Freeze Test Evaluation}
+After training and plan selection were frozen, the Seed-42 Epoch-10 B-cache model was evaluated once in plaintext on locked Fold-10 ($N=2{,}158$). Across all test records, logits spanned $[-1.6027, 5.5230]$ with zero values outside $[-6, 6]$ (and two outside $[-4, 4]$). This bounded range kept polynomial approximation error small against exact sigmoid (mean absolute error $0.0413$, max $0.0984$, RMSE $0.0492$) and achieved 100.0\% discrete prediction agreement. At threshold $t=0.500$, test ROC-AUC reached 0.7670 (95\% CI $[0.747, 0.787]$) with accuracy 0.6766 ($\mathrm{TP}=747$, $\mathrm{TN}=713$, $\mathrm{FP}=199$, $\mathrm{FN}=499$), representing a modest $-0.0229$ ROC-AUC and $-0.0257$ accuracy shift from Fold~9. These results establish benchmark consistency under the study objective rather than clinical readiness. Section~\ref{sec:comparison} details end-to-end communication cost and same-split binary baseline comparisons.
+
+%% ---------------------------------------------------------------
+\section{Baseline Comparisons and System Efficiency Context}
+\label{sec:comparison}
+%% ---------------------------------------------------------------
+
+\subsection{Same-Split Binary Baseline Protocol}
+To isolate model capacity and feature representation on identical data, we evaluate all binary baselines on the exact same patient-disjoint PTB-XL fold split (Folds~1--8 train, $N=17{,}084$; Fold~9 validation, $N=2{,}146$; Fold~10 locked test, $N=2{,}158$) and verified binary HDF5 labels. Six plaintext baselines are compared against our frozen Seed-42 Epoch-10 \emph{CKKS-LR B-cache} model:
+\begin{enumerate}
+  \item \emph{HESplitNet ECGConv1D (raw waveforms)}: the two-block one-dimensional convolutional neural network (1D-CNN) from the HESplitNet repository~\cite{nguyen2023split} (\texttt{Conv1d(12,16,k=7,pad=3)} $\to$ \texttt{LeakyReLU(0.1)} $\to$ \texttt{MaxPool1d(2)} $\to$ \texttt{Conv1d(16,8,k=5,pad=2)} $\to$ \texttt{LeakyReLU(0.1)} $\to$ \texttt{MaxPool1d(2)} $\to$ \texttt{Linear(2000,2)}). It trained on per-lead standardized $12\times 1{,}000$ waveforms for 60 epochs (Adam $\eta=10^{-3}$, batch size 32, seed 42; best validation checkpoint at Epoch~5, 222.88~s total), yielding $8\times 250=2{,}000$ flattened features.
+  \item \emph{MLP on 48 features (our implementation)}: a three-layer perceptron ($48\to 128\to 256\to 2$ with \texttt{LeakyReLU}, 60 epochs, Adam $\eta=10^{-3}$, batch size 64, seed 42; best checkpoint at Epoch~7) trained on the same 48 median-centered features.
+  \item \emph{1D-CNN on 48 features (our implementation)}: a two-layer 1D-CNN (\texttt{Conv1d(1,16,k=5,pad=2)} $\to$ \texttt{MaxPool1d(2)} $\to$ \texttt{Conv1d(16,8,k=3,pad=1)} $\to$ \texttt{MaxPool1d(2)} $\to$ \texttt{Linear(96,2)}, same optimizer and horizon; best checkpoint at Epoch~28). It treats the 48 standardized features as a length-48 sequence ($48\to 24\to 24\to 12$, giving $8\times 12=96$ features).
+  \item \emph{Plaintext LR (L-BFGS, with bias, median-centered)}: a converged scikit-learn \texttt{LogisticRegression} classifier with intercept on the 48 median-centered features.
+  \item \emph{Plaintext LR (L-BFGS, with bias, uncentered)}: the pre-centering scikit-learn \texttt{LogisticRegression} classifier trained on uncentered 48-feature vectors ($C=1.0$).
+  \item \emph{Matched Plaintext Poly-LR (10 epochs, no bias)}: a double-precision control matching the $P_3(z)$ activation, 10 full-batch GD epochs, $\eta=0.05$, $\lambda=0.01$, $C=1.0$, and seed-42 weights of the CKKS circuit.
+\end{enumerate}
+Primary Fold-10 metrics use the pre-specified threshold $t=0.500$; we also report evaluation at the Fold-9 accuracy-optimal threshold $t^\star=0.445$.
+
+\subsection{Same-Split Binary Classification Results}
+Table~\ref{tab:comparison} reports Fold-10 test metrics across all methods evaluated on the identical binary task and split. Raw-waveform \emph{HESplitNet ECGConv1D} achieves the highest discrimination (ROC-AUC 0.8977, accuracy 0.8082 at $t=0.500$, rising to 0.8128 at Fold-9 threshold $t^\star=0.340$). On the 48 median-centered features, plaintext neural baselines (\emph{MLP} ROC-AUC 0.8623, \emph{1D-CNN} ROC-AUC 0.8521) and converged L-BFGS LR with bias (ROC-AUC 0.8051, 95\% bootstrap CI $[0.787, 0.824]$) outperform our 10-epoch bias-free \emph{CKKS-LR B-cache} model (ROC-AUC 0.7670, accuracy 0.6766 at $t=0.500$). At the same time, \emph{CKKS-LR B-cache} surpasses the converged uncentered L-BFGS baseline (ROC-AUC 0.7463) by $+0.0207$ ROC-AUC despite using a bias-free 10-epoch linear circuit, confirming the empirical value of per-record median centering on PTB-XL.
+
+Notably, \emph{Matched Plaintext Poly-LR} produces identical Fold-10 metrics to \emph{CKKS-LR B-cache} to four decimal places (ROC-AUC 0.7670, accuracy 0.6766, F1 0.6816, sensitivity 0.5995, specificity 0.7818; max weight difference $2.16\times 10^{-6}$). The accuracy gap relative to the plaintext MLP (0.8623) and median-centered L-BFGS LR (0.8051) therefore stems from linear capacity, the missing intercept, and the 10-epoch horizon rather than CKKS noise. Applying Fold-9 threshold $t^\star=0.445$ raises CKKS-LR Fold-10 accuracy to 0.7085 and sensitivity to 0.7713 while keeping ROC-AUC at 0.7670 (95\% bootstrap CI $[0.747, 0.787]$). Direct encrypted comparisons against independent encrypted LR pipelines, shallower modulus chains ($L_{\max}<7$), and automatic-rescaling compilers (such as OpenFHE~\cite{albadawi2022openfhe}) remain for future benchmarking.
+
+\begin{table}[!t]
+\caption{Same-Split Binary PTB-XL Comparison (Official Fold-10 Test, $N=2{,}158$, Single Seed~42; CKKS-LR AUC 95\% Bootstrap CI $[0.747, 0.787]$)}
+\label{tab:comparison}
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\multirow{2}{*}{Method (Input)} & \multirow{2}{*}{HE?} & \multirow{2}{*}{Test AUC} & \multirow{2}{*}{Test Acc.} & \multirow{2}{*}{F1} & \multirow{2}{*}{Sens.} & \multirow{2}{*}{Spec.} \\
+& & & & & & \\
+\midrule
+HESplitNet ECGConv1D (bin., $12{\times}1000$) & No & 0.8977 & 0.8082 & 0.8211 & 0.7624 & 0.8706 \\
+MLP on 48 feat.\ (median-cent., our impl.) & No & 0.8623 & 0.7836 & 0.8088 & 0.7929 & 0.7708 \\
+1D-CNN on 48 feat.\ (median-cent., our impl.) & No & 0.8521 & 0.7641 & 0.8011 & 0.8226 & 0.6842 \\
+Plaintext LR (L-BFGS, bias, median-cent.) & No & 0.8051 & 0.7294 & 0.7664 & 0.7689 & 0.6754 \\
+Matched Plaintext Poly-LR (10 ep, no bias) & No & 0.7670 & 0.6766 & 0.6816 & 0.5995 & 0.7818 \\
+Plaintext LR (L-BFGS, bias, uncentered) & No & 0.7463 & 0.6942 & 0.7387 & 0.7488 & 0.6195 \\
+\midrule
+\textbf{CKKS-LR B-cache (ours, $t=0.500$)} & \textbf{CKKS} & \textbf{0.7670} & \textbf{0.6766} & \textbf{0.6816} & \textbf{0.5995} & \textbf{0.7818} \\
+CKKS-LR B-cache (ours, Fold-9 $t^\star=0.445$) & CKKS & 0.7670 & 0.7085 & 0.7534 & 0.7713 & 0.6228 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\subsection{System Efficiency and Non-Like-for-Like Split-Learning Context}
+Serialized TenSEAL measurements quantify end-to-end communication cost in our CKKS-LR protocol. Setup transfers 147 ciphertexts ($\Enc(X)$ and $\Enc(y)$ at $L_7$, $\approx 0.20$~GB total, plus $\{pk, evk\}$). Each epoch then transfers 48 uploaded weight ciphertexts ($\approx 0.06$~GB at $L_7$) and 144 downloaded gradient ciphertexts ($\approx 0.04$~GB at $L_1$ under Condition~B, $\approx 0.10$~GB/epoch total; $\approx 0.13$~GB/epoch at $L_2$ under Condition~A). Under the B-cache plan, mean epoch duration is 8.37~s (95\% CI $[7.19, 9.55]$; 86.11~s cumulative training time over 10 epochs).
+
+As broad protocol context, Khan et al.~\cite{khan2023hesplitnet} evaluate U-shaped CKKS split learning~\cite{nguyen2023split} on PTB-XL under a five-class task over raw $100$~Hz $12\times 1{,}000$ waveforms (90\%/10\% split). Table~I of~\cite{khan2023hesplitnet} reports 67.68\% plaintext accuracy and 64.22\%--65.42\% HE test accuracy across four CKKS parameterizations (65.33\% at $P=2{,}048$; 65.42\% at $P=8{,}192$). Reported per-epoch runtimes range from 7,605~s to 72,534~s, with communication printed as up to \emph{115.64~Tb per epoch} under $P=8{,}192, C=[40,21,21,40], \Delta=2^{21}$ ($\approx 14{,}455$~GB if read strictly as terabits). These figures are \emph{not} like-for-like comparable to Table~\ref{tab:comparison}: the label space, input representation, protocol structure, model architecture, and hardware/software stacks all differ across both studies, illustrating an accuracy--efficiency trade-off rather than a direct ranking.
+
+%% ---------------------------------------------------------------
+\section{Discussion and Threats to Validity}
+\label{sec:discussion}
+%% ---------------------------------------------------------------
+Before generalizing these planning results to clinical cloud deployments, we examine threats to internal, external, and construct validity.
+
+\subsection{Internal Validity}
+First, all timing runs executed on Windows under the default \texttt{Balanced} power plan without frequency pinning. Neither the microbenchmark suite (descending $L_7 \to L_1$) nor the $4 \times 3$ training grid (fixed \texttt{A-repeat}, \texttt{A-cache}, \texttt{B-repeat}, \texttt{B-cache} order per seed) randomized execution sequence. Thermal boost drift across back-to-back runs may therefore widen confidence intervals on earlier plans (\texttt{A-repeat}: $[100.54, 171.60]$~s; \texttt{A-cache}: $[107.81, 144.77]$~s) relative to \texttt{B-cache} ($[73.68, 98.54]$~s); wait-free randomized ordering and clock pinning are straightforward controls. Second, the same-split neural and converged L-BFGS controls in Table~\ref{tab:comparison} ran on Seed~42 alone rather than three seeds, though deterministic initialization makes Seed-42 comparison exact against \emph{Matched Plaintext Poly-LR} ($\le 2.16 \times 10^{-6}$ weight difference).
+
+\subsection{External Validity}
+First, experiments used a single consumer laptop host (AMD Ryzen~7 5800HS, 16~GB RAM, no GPU) running TenSEAL~0.3.17 / Microsoft SEAL~4.3.3. While exact operation counts and Eq.~\eqref{eq:rns_cost} RNS scaling generalize across CPU backends, break-even horizons ($E \ge 2$) and RAM footprints depend on memory bandwidth, core count, and backend choices (such as GPU or OpenFHE). Second, our evaluation covers one clinical cohort (PTB-XL) under a study-specific binary task over 48 median-centered features. Although the 48-plan boundary grid validates planner ranking across 8 workloads ($N\in\{8{,}192,8{,}193,16{,}384,16{,}385\}\times D\in\{12,48\}$, Conditions~A/B/C), multi-label generalization and external cohorts were not tested. Third, our semi-honest single-CSP threat model allows per-epoch client decryption (Section~\ref{sec:security}): it does not address malicious server integrity, timing side channels, or multi-party gradient exposure, which would require ciphertext-only bootstrapped updates or multiparty RLWE~\cite{mouchet2021mhe}.
+
+\subsection{Construct Validity}
+First, the 10-epoch linear model omits an intercept and uses degree-3 Chebyshev polynomial $P_3(z)$ tuned on $[-8, 8]$. Because $P_3(z)$ diverges outside $[-8, 8]$ (prior uncentered ECG inputs produced $z \approx 112.1$), polynomial activation safety depends directly on input scaling. Second, the analytical cost model omits Python loop and object-allocation overhead, causing a 10.21\%--19.04\% per-run under-prediction across PTB-XL plans (16.78\% mean MAPE across all 52 plans). Consequently, the model serves as an accurate ordinal ranker ($\rho = 0.998$ overall, $\rho = 1.000$ on PTB-XL, 0.00\% regret) rather than a strict wall-clock SLA predictor. Finally, Fold-10 accuracy and ROC-AUC measure encrypted plaintext-equivalence under our study objective rather than clinical diagnostic readiness.
+
+%% ---------------------------------------------------------------
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+%% ---------------------------------------------------------------
+This study evaluated workload-aware RNS-CKKS circuit planning for outsourced binary ECG LR over 17,084 PTB-XL training records ($D=48$ median-centered features, 10~epochs, 3~seeds), answering all four research questions:
+\begin{itemize}
+  \item \textbf{RQ1 (Modulus-level placement):} Stepping prediction errors from $L_3$ to $L_2$ before gradient dot products cut isolated dot-product latency from 43.67~ms to 22.43~ms (1.95x speedup) and cached per-epoch gradient time from 7.58~s to 3.85~s (1.97x stage speedup; 1.47x cumulative speedup, 95\% CI $[1.24, 1.70]$). Validation ROC-AUC stayed identical across plans (0.7842, divergence $<3\times 10^{-7}$), with gradient error $\le 7.28\times 10^{-6}$.
+  \item \textbf{RQ2 (Feature-alignment caching):} One-time setup alignment (2.42~s setup time for B-cache) removed 2.55~s/epoch of repeated alignment, breaking even at 0.99--1.04~epochs across 8 boundary workloads and saving time for all $E \ge 2$ when 72~MB ($L_2$) or 108~MB ($L_3$) RAM is available. Combined with $L_2$ gradient entry, B-cache cut mean cumulative training time from 136.07~s to 86.11~s (1.59x speedup, 95\% CI $[0.98, 2.20]$).
+  \item \textbf{RQ3 (Runtime cost modeling):} Across all 52 measured plans (4 PTB-XL and 48 boundary plans), the analytical model achieved $R^2 = 0.92$, $\rho = 0.998$ ($\rho = 1.000$ on PTB-XL), and 0.00\% empirical decision regret. Unmodeled Python wrapper overhead accounts for the 10.21\%--19.04\% PTB-XL per-run under-prediction (16.78\% overall) without altering plan ranking.
+  \item \textbf{RQ4 (End-to-end cost and accuracy trade-off):} Condition~B transfers $\approx 0.20$~GB at setup (147 ciphertexts plus $\{pk, evk\}$) and $\approx 0.10$~GB/epoch while averaging 8.37~s/epoch under B-cache (95\% CI $[7.19, 9.55]$). On locked Fold-10 ($N=2{,}158$), CKKS-LR matches its plaintext polynomial control to four decimal places (ROC-AUC 0.7670, 95\% CI $[0.747, 0.787]$; accuracy 0.6766), trading accuracy below raw-waveform \emph{HESplitNet ECGConv1D} (0.8977) and plaintext \emph{MLP} (0.8623) for orders-of-magnitude lower runtime and bandwidth than CKKS split CNNs~\cite{khan2023hesplitnet}.
+\end{itemize}
+
+\subsection*{Future Work}
+\begin{enumerate}
+  \item \textbf{Threshold-CKKS multi-site training:} Extend our hospital--cloud protocol to multi-institutional consortia via multiparty RLWE CKKS~\cite{mouchet2021mhe,froelicher2021spindle}, combining distributed key-switching and IND-CPA$^D$-safe noise flooding~\cite{li2021security}.
+  \item \textbf{GPU backends and tight SLA modeling:} Port $L_2$ step-down and static caching to GPU RNS backends and OpenFHE automatic-rescaling modes~\cite{albadawi2022openfhe}, profiling wrapper overhead under pinned clocks and randomized run order to tighten SLA accuracy.
+  \item \textbf{Bootstrapped ciphertext-only updates with measured overhead:} Replace per-epoch client decryption with server-side bootstrapped updates using automated bootstrap placement~\cite{cheon2024dacapo,zhou2026orbit}, measuring bootstrap latency and memory cost against our 8.37~s/epoch baseline and shallower chains ($L_{\max}<7$).
+  \item \textbf{Richer encrypted models and external cohorts:} Extend static-cache planning beyond bias-free LR to batched parallel models~\cite{bergamaschi2019gwas} and encrypted neural heads~\cite{lee2023hetal} evaluated on PTB-XL+ features~\cite{strodthoff2023ptbxlplus} and external ECG cohorts.
+\end{enumerate}
+
+\subsection*{Code and Data Availability}
+All preprocessing, validation, baseline training, CKKS microbenchmarking, cost-modeling, planner, and unit-test scripts---alongside pinned environment manifests and frozen result archives---are maintained in the study artifact repository (to be published upon acceptance; raw waveforms are excluded under upstream terms). The PTB-XL v1.0.3 dataset is publicly available on PhysioNet (\url{https://physionet.org/content/ptb-xl/1.0.3/}, DOI: \texttt{10.1038/s41597-020-0495-6})~\cite{wagner2020ptbxl}.
+
+\subsection*{Ethics Statement}
+This study uses exclusively public, previously de-identified PTB-XL v1.0.3 ECG data~\cite{wagner2020ptbxl} under the Creative Commons Attribution 4.0 (CC BY 4.0) licence. No new human data collection, patient interaction, clinical intervention, or re-identification was performed, and patient-disjoint official fold splits were maintained throughout. The evaluated models benchmark cryptographic scheduling under a study-defined binary label and are not intended for clinical diagnosis.
+
+\appendices
+\section{Microsoft SEAL Chain-Index and Bit-Width Mapping}
+\label{app:seal_mapping}
+Under Microsoft SEAL's modulus chain in TenSEAL~0.3.17, active-prime level $L_k$ ($k \in \{1,\dots,7\}$) corresponds to \texttt{coeff\_modulus\_size()} $=k$ and zero-indexed \texttt{chain\_index} $= k - 1$. Active data bit-width equals $20 + 40k$~bits alongside the reserved $60$-bit key-switching prime $P$ (Table~\ref{tab:seal_mapping}).
+
+\begin{table}[!t]
+\caption{Mapping From Active-Prime Level $L_k$ to Microsoft SEAL Chain Index and Data Bit-Width}
+\label{tab:seal_mapping}
+\centering
+\footnotesize
+\begin{tabular}{@{}ccc@{}}
+\toprule
+Active-Prime Level & SEAL \texttt{chain\_index} & Active Data Modulus Bits\\
+\midrule
+$L_7$ & 6 & 300 ($[60,40,40,40,40,40,40]$)\\
+$L_6$ & 5 & 260 ($[60,40,40,40,40,40]$)\\
+$L_5$ & 4 & 220 ($[60,40,40,40,40]$)\\
+$L_4$ & 3 & 180 ($[60,40,40,40]$)\\
+$L_3$ & 2 & 140 ($[60,40,40]$)\\
+$L_2$ & 1 & 100 ($[60,40]$)\\
+$L_1$ & 0 & 60 ($[60]$)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Hardware, Operating System, and Software Environment Details}
+\label{app:platform_details}
+Tables~\ref{tab:platform_details} and~\ref{tab:software_env} record the complete hardware platform identifiers, thread-pool defaults, operating-system build numbers, and pinned software dependency versions used across all benchmark executions.
+
+\begin{table}[!t]
+\caption{Detailed Benchmark Host Hardware and Operating System Identifiers}
+\label{tab:platform_details}
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}ll@{}}
+\toprule
+Component & Specification / Identifier\\
+\midrule
+Host chassis & ASUSTeK VivoBook M1603QA (laptop)\\
+Processor & AMD Ryzen 7 5800HS with Radeon Graphics (8C/16T)\\
+CPU architecture ID & AMD64 Family 25 Model 80 Stepping 0\\
+Reported clock bounds & 1.99~GHz base / 3.201~GHz max boost\\
+Physical RAM & 16~GB (16,539,385,856 bytes)\\
+Operating system & Windows 11 Home Single Language, build \texttt{10.0.26200-SP0}\\
+Active power scheme & \texttt{Balanced} (GUID \texttt{381b4222-f694-41f0-9685-ff5bb260df2e})\\
+Thread / API controls & \texttt{OMP}/\texttt{MKL} unset; TenSEAL C++ pool = 16; auto-mode on\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[!t]
+\caption{Pinned Software Environment and Package Versions}
+\label{tab:software_env}
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+Component & Pinned Version & Primary Role\\
+\midrule
+Python & 3.13.5 & Host runtime interpreter\\
+TenSEAL & 0.3.17 & Python CKKS wrapper \& thread pool\\
+Microsoft SEAL & 4.3.3 (bundled) & RNS-CKKS polynomial/NTT engine\\
+NumPy / SciPy & 2.3.4 / 1.16.2 & Vector math \& $t$-CI statistics\\
+pandas / scikit-learn & 2.3.3 / 1.7.2 & Feature staging, scaler, L-BFGS, metrics\\
+PyTorch & 2.14.1+cpu & Same-split MLP/CNN plaintext baselines\\
+matplotlib / wfdb & 3.10.7 / 4.3.1 & Publication plotting \& ECG I/O\\
+joblib / tqdm & 1.5.2 / 4.68.3 & Scaler persistence \& progress logging\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Calibrated Primitive Latencies and Full Boundary Grid Tables}
+\label{app:additional_tables}
+Table~\ref{tab:primitive_latencies} summarizes the persistent-worker CKKS primitive latencies ($n=30$ steady-state repetitions preceded by 5~warm-ups) used to calibrate the analytical cost model across active levels $L_7$--$L_1$, and Table~\ref{tab:boundary_grid} reports the complete per-workload runtime, break-even, error, and regret metrics across all 8 pre-registered boundary workloads ($\mathrm{VB1}$--$\mathrm{VB8}$, $n=5$ repetitions per schedule).
+
+\begin{table}[!t]
+\caption{Persistent-Worker CKKS Primitive Latencies Across Active Modulus Levels ($n=30$, Mean and 95\% $t$-CI in ms)}
+\label{tab:primitive_latencies}
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Primitive Operation & Active Level & Latency (ms, mean [95\% CI])\\
+\midrule
+\texttt{ct\_ct\_mul\_rescale} & $L_7 / L_6 / L_5$ & 20.38 / 15.71 / 13.46\\
+\texttt{ct\_ct\_mul\_rescale} & $L_4 / L_3 / L_2$ & 10.27 / 6.43 / 3.97\\
+\texttt{pt\_mul\_one\_rescale} & $L_7 / L_6 / L_5$ & 3.50 / 3.12 / 2.68\\
+\texttt{pt\_mul\_one\_rescale} & $L_4 / L_3 / L_2$ & 2.10 / 1.64 / 1.18\\
+\texttt{slot\_sum} ($S=8{,}192$) & $L_7 / L_6 / L_5$ & 211.63 / 165.56 / 124.99\\
+\texttt{slot\_sum} ($S=8{,}192$) & $L_4 / L_3 / L_2 / L_1$ & 91.01 / 60.33 / 38.24 / 18.65\\
+\texttt{gradient\_dot\_product} & $L_3 \to L_2$ (Cond.~A) & 43.67 $[42.68, 44.65]$\\
+\texttt{gradient\_dot\_product} & $L_2 \to L_1$ (Cond.~B) & 22.43 $[22.27, 22.60]$\\
+\texttt{feature\_align} ($b_X=4 / 5$) & $L_7 \to L_3 / L_2$ & 11.97 $[11.77, 12.16]$ / 13.57 $[13.41, 13.73]$\\
+\texttt{level\_adjustment} (\texttt{* 1.0}) & $L_3 \to L_2$ & 1.70 $[1.64, 1.75]$\\
+\texttt{decryption\_scalar} & $L_2 / L_1$ & 1.65 $[1.63, 1.67]$ / 0.78 $[0.75, 0.80]$\\
+\texttt{weight\_encryption\_scalar} & $L_7$ & 14.24 $[14.08, 14.40]$\\
+\texttt{forward\_linear\_accum\_step} & $L_7 \to L_6$ & 21.02 $[20.33, 21.70]$\\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table*}[!t]
+\caption{Pre-Registered Boundary Validation Grid Across 8 Workloads ($n=5$ Repetitions Each; 0.00\% Planner Decision Regret Throughout)}
+\label{tab:boundary_grid}
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+ID & Shape ($N, D, B$) & A-repeat Meas.\ / Pred.\ (s) & B-cache Meas.\ / Pred.\ (s) & B-cache Setup (s) & Break-Even (ep.) & Max Grad AE & Best / Selected\\
+\midrule
+VB1 & $(8{,}192, 12, 1)$  & 13.12 / 11.67  & 9.67 / 7.76   & 0.17 & 1.00 & $1.64\times 10^{-5}$ & B-cache / B-cache\\
+VB2 & $(8{,}192, 48, 1)$  & 51.43 / 44.99  & 36.66 / 29.30 & 0.68 & 1.04 & $1.64\times 10^{-5}$ & B-cache / B-cache\\
+VB3 & $(8{,}193, 12, 2)$  & 24.89 / 21.64  & 17.44 / 13.82 & 0.33 & 1.01 & $1.61\times 10^{-5}$ & B-cache / B-cache\\
+VB4 & $(8{,}193, 48, 2)$  & 94.93 / 83.14  & 65.70 / 51.76 & 1.34 & 1.01 & $1.61\times 10^{-5}$ & B-cache / B-cache\\
+VB5 & $(16{,}384, 12, 2)$ & 24.66 / 21.64  & 17.31 / 13.82 & 0.33 & 0.99 & $1.61\times 10^{-5}$ & B-cache / B-cache\\
+VB6 & $(16{,}384, 48, 2)$ & 94.44 / 83.14  & 65.68 / 51.76 & 1.34 & 1.00 & $1.60\times 10^{-5}$ & B-cache / B-cache\\
+VB7 & $(16{,}385, 12, 3)$ & 35.88 / 31.60  & 24.83 / 19.87 & 0.50 & 0.99 & $1.61\times 10^{-5}$ & B-cache / B-cache\\
+VB8 & $(16{,}385, 48, 3)$ & 138.10 / 121.29 & 95.18 / 74.22 & 2.03 & 1.01 & $1.65\times 10^{-5}$ & B-cache / B-cache\\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

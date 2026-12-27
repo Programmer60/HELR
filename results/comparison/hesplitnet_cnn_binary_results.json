@@ -1,0 +1,344 @@
+{
+  "model": "HESplitNet ECGConv1D (plaintext, raw 12x1000 waveforms)",
+  "task": "Binary NORM vs Abnormal (exact match to project policy)",
+  "split": "Official fold split (train folds 1-8, val fold 9, test fold 10)",
+  "seed": 42,
+  "epochs": 60,
+  "batch_size": 32,
+  "lr": 0.001,
+  "standardization": "Per-lead mean/std fitted on folds 1-8",
+  "best_epoch": 5,
+  "best_val_auc": 0.9096,
+  "fold9_selected_threshold": 0.34,
+  "val_metrics": {
+    "auc": 0.9096,
+    "acc": 0.8206,
+    "f1": 0.8328,
+    "sens": 0.7784,
+    "spec": 0.8775
+  },
+  "val_metrics_tuned": {
+    "auc": 0.9096,
+    "acc": 0.836,
+    "f1": 0.8575,
+    "sens": 0.8596,
+    "spec": 0.8042
+  },
+  "test_metrics": {
+    "auc": 0.8977,
+    "acc": 0.8082,
+    "f1": 0.8211,
+    "sens": 0.7624,
+    "spec": 0.8706
+  },
+  "test_metrics_tuned": {
+    "auc": 0.8977,
+    "acc": 0.8128,
+    "f1": 0.8392,
+    "sens": 0.8459,
+    "spec": 0.7675
+  },
+  "total_training_s": 222.88,
+  "history": [
+    {
+      "epoch": 1,
+      "val_auc": 0.8872,
+      "val_acc": 0.787
+    },
+    {
+      "epoch": 2,
+      "val_auc": 0.9016,
+      "val_acc": 0.8034
+    },
+    {
+      "epoch": 3,
+      "val_auc": 0.9065,
+      "val_acc": 0.8253
+    },
+    {
+      "epoch": 4,
+      "val_auc": 0.9092,
+      "val_acc": 0.8313
+    },
+    {
+      "epoch": 5,
+      "val_auc": 0.9096,
+      "val_acc": 0.8206
+    },
+    {
+      "epoch": 6,
+      "val_auc": 0.9086,
+      "val_acc": 0.8225
+    },
+    {
+      "epoch": 7,
+      "val_auc": 0.9066,
+      "val_acc": 0.8262
+    },
+    {
+      "epoch": 8,
+      "val_auc": 0.8986,
+      "val_acc": 0.8183
+    },
+    {
+      "epoch": 9,
+      "val_auc": 0.9076,
+      "val_acc": 0.8187
+    },
+    {
+      "epoch": 10,
+      "val_auc": 0.9039,
+      "val_acc": 0.8253
+    },
+    {
+      "epoch": 11,
+      "val_auc": 0.9038,
+      "val_acc": 0.8229
+    },
+    {
+      "epoch": 12,
+      "val_auc": 0.9034,
+      "val_acc": 0.8211
+    },
+    {
+      "epoch": 13,
+      "val_auc": 0.9015,
+      "val_acc": 0.8239
+    },
+    {
+      "epoch": 14,
+      "val_auc": 0.9066,
+      "val_acc": 0.8308
+    },
+    {
+      "epoch": 15,
+      "val_auc": 0.8951,
+      "val_acc": 0.8201
+    },
+    {
+      "epoch": 16,
+      "val_auc": 0.898,
+      "val_acc": 0.8099
+    },
+    {
+      "epoch": 17,
+      "val_auc": 0.8968,
+      "val_acc": 0.8159
+    },
+    {
+      "epoch": 18,
+      "val_auc": 0.8884,
+      "val_acc": 0.8029
+    },
+    {
+      "epoch": 19,
+      "val_auc": 0.8964,
+      "val_acc": 0.8145
+    },
+    {
+      "epoch": 20,
+      "val_auc": 0.8962,
+      "val_acc": 0.8164
+    },
+    {
+      "epoch": 21,
+      "val_auc": 0.8838,
+      "val_acc": 0.8024
+    },
+    {
+      "epoch": 22,
+      "val_auc": 0.8944,
+      "val_acc": 0.8071
+    },
+    {
+      "epoch": 23,
+      "val_auc": 0.8879,
+      "val_acc": 0.8103
+    },
+    {
+      "epoch": 24,
+      "val_auc": 0.8912,
+      "val_acc": 0.815
+    },
+    {
+      "epoch": 25,
+      "val_auc": 0.8906,
+      "val_acc": 0.8094
+    },
+    {
+      "epoch": 26,
+      "val_auc": 0.8917,
+      "val_acc": 0.8048
+    },
+    {
+      "epoch": 27,
+      "val_auc": 0.8857,
+      "val_acc": 0.8006
+    },
+    {
+      "epoch": 28,
+      "val_auc": 0.8963,
+      "val_acc": 0.8136
+    },
+    {
+      "epoch": 29,
+      "val_auc": 0.8864,
+      "val_acc": 0.8066
+    },
+    {
+      "epoch": 30,
+      "val_auc": 0.8813,
+      "val_acc": 0.8075
+    },
+    {
+      "epoch": 31,
+      "val_auc": 0.8854,
+      "val_acc": 0.8071
+    },
+    {
+      "epoch": 32,
+      "val_auc": 0.8913,
+      "val_acc": 0.8136
+    },
+    {
+      "epoch": 33,
+      "val_auc": 0.8789,
+      "val_acc": 0.802
+    },
+    {
+      "epoch": 34,
+      "val_auc": 0.8797,
+      "val_acc": 0.795
+    },
+    {
+      "epoch": 35,
+      "val_auc": 0.8812,
+      "val_acc": 0.7996
+    },
+    {
+      "epoch": 36,
+      "val_auc": 0.8852,
+      "val_acc": 0.7954
+    },
+    {
+      "epoch": 37,
+      "val_auc": 0.8727,
+      "val_acc": 0.795
+    },
+    {
+      "epoch": 38,
+      "val_auc": 0.8793,
+      "val_acc": 0.8029
+    },
+    {
+      "epoch": 39,
+      "val_auc": 0.8803,
+      "val_acc": 0.801
+    },
+    {
+      "epoch": 40,
+      "val_auc": 0.8712,
+      "val_acc": 0.7936
+    },
+    {
+      "epoch": 41,
+      "val_auc": 0.8724,
+      "val_acc": 0.7931
+    },
+    {
+      "epoch": 42,
+      "val_auc": 0.8717,
+      "val_acc": 0.7922
+    },
+    {
+      "epoch": 43,
+      "val_auc": 0.8777,
+      "val_acc": 0.7996
+    },
+    {
+      "epoch": 44,
+      "val_auc": 0.8827,
+      "val_acc": 0.8052
+    },
+    {
+      "epoch": 45,
+      "val_auc": 0.8785,
+      "val_acc": 0.8034
+    },
+    {
+      "epoch": 46,
+      "val_auc": 0.8701,
+      "val_acc": 0.7954
+    },
+    {
+      "epoch": 47,
+      "val_auc": 0.8719,
+      "val_acc": 0.7954
+    },
+    {
+      "epoch": 48,
+      "val_auc": 0.8776,
+      "val_acc": 0.7931
+    },
+    {
+      "epoch": 49,
+      "val_auc": 0.8831,
+      "val_acc": 0.8048
+    },
+    {
+      "epoch": 50,
+      "val_auc": 0.8819,
+      "val_acc": 0.808
+    },
+    {
+      "epoch": 51,
+      "val_auc": 0.8735,
+      "val_acc": 0.7973
+    },
+    {
+      "epoch": 52,
+      "val_auc": 0.8752,
+      "val_acc": 0.7978
+    },
+    {
+      "epoch": 53,
+      "val_auc": 0.8708,
+      "val_acc": 0.794
+    },
+    {
+      "epoch": 54,
+      "val_auc": 0.8742,
+      "val_acc": 0.7908
+    },
+    {
+      "epoch": 55,
+      "val_auc": 0.8689,
+      "val_acc": 0.7875
+    },
+    {
+      "epoch": 56,
+      "val_auc": 0.8738,
+      "val_acc": 0.8015
+    },
+    {
+      "epoch": 57,
+      "val_auc": 0.8763,
+      "val_acc": 0.7982
+    },
+    {
+      "epoch": 58,
+      "val_auc": 0.872,
+      "val_acc": 0.7936
+    },
+    {
+      "epoch": 59,
+      "val_auc": 0.8763,
+      "val_acc": 0.7996
+    },
+    {
+      "epoch": 60,
+      "val_auc": 0.8661,
+      "val_acc": 0.7922
+    }
+  ]
+}

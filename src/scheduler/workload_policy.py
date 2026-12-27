@@ -69,12 +69,12 @@ class WorkloadSchedulerPolicy:
     ) -> float:
         """
         Estimates RAM required to cache aligned feature ciphertexts.
-        Active primes:
-          Level 3 -> 4 active primes (60+40+40+40) -> 4 uint64 per coefficient
-          Level 2 -> 3 active primes (60+40+40)    -> 3 uint64 per coefficient
+        Active data primes equal grad_level (coeff_modulus_size()):
+          Level 3 -> 3 active data primes -> 3 uint64 per coefficient (108 MB for B=3, D=48)
+          Level 2 -> 2 active data primes -> 2 uint64 per coefficient (72 MB for B=3, D=48)
         Each ciphertext has 2 RNS polynomial components.
         """
-        active_primes = grad_level + 1
+        active_primes = grad_level
         bytes_per_ct = poly_modulus_degree * 2 * active_primes * 8
         total_bytes = B * D * bytes_per_ct
         return total_bytes / (1024.0 * 1024.0)

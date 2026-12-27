@@ -1,0 +1,15 @@
+# Core CKKS & Scientific Stack (verified on Python 3.13.5)
+tenseal==0.3.17
+numpy==2.3.4
+scipy==1.16.2
+scikit-learn==1.7.2
+pandas==2.3.3
+matplotlib==3.10.7
+wfdb==4.3.1
+joblib==1.5.2
+tqdm==4.68.3
+
+# Waveform baselines & testing
+torch>=2.0.0
+h5py>=3.10.0
+pytest>=8.0.0

@@ -223,7 +223,7 @@ class TestMemoryBudgetRejection:
 
     def test_small_budget_rejects_all_cached_plans(self):
         pol = make_policy()
-        # 5 MB is far below the B-cache requirement (~108 MB)
+        # 5 MB is far below the B-cache requirement (72 MB)
         best, all_plans = pol.select_plan(
             N=PRODUCTION_N, D=PRODUCTION_D, epochs=10, memory_budget_mb=5.0
         )
@@ -423,15 +423,15 @@ class TestMemoryEstimation:
     """Auxiliary test — verify ciphertext memory formula."""
 
     def test_b_cache_memory_estimate(self):
-        """Level 2 → 3 active primes → B * D ciphertexts."""
+        """Level 2 -> 2 active data primes -> B * D ciphertexts."""
         B = 3       # ceil(17084 / 8192)
         D = 48
         grad_level = 2
         poly_degree = 16384
-        # active_primes = grad_level + 1 = 3
-        # bytes_per_ct = 16384 * 2 * 3 * 8 = 786432
-        # total = B * D * 786432 = 3 * 48 * 786432 = 113246208 bytes ≈ 108.0 MB
-        expected_mb = (B * D * poly_degree * 2 * (grad_level + 1) * 8) / (1024 * 1024)
+        # active_primes = grad_level = 2
+        # bytes_per_ct = 16384 * 2 * 2 * 8 = 524288
+        # total = B * D * 524288 = 3 * 48 * 524288 = 75497472 bytes = 72.0 MB
+        expected_mb = (B * D * poly_degree * 2 * grad_level * 8) / (1024 * 1024)
         actual_mb = WorkloadSchedulerPolicy.estimate_ciphertext_memory_mb(
             B=B, D=D, grad_level=grad_level, poly_modulus_degree=poly_degree
         )

@@ -1,24 +1,35 @@
-# MIMIC-IV restricted clinical data
-mimic-iv/
-mimic-iii-clinical-database-1.4/
-*.csv.gz
-*.csv
-*.csv.gz
-*.csv
-ppg+dalia
-MHEALTHDATASET
-mit-bih-arrhythmia-database-1.0.0.zip
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
 
-# Generated MIMIC-derived datasets
-data/processed/
-data/intermediate/
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.github/modernize/
 
-# Local secrets
+# Local secrets & binaries
 .env
 *.key
-
-# PTB-XL datasets and preprocessed artifacts
-ptb-xl-*/
 *.zip
-data/ptbxl_smoke/
-data/ptbxl_processed/
+*.docx
+
+# Clinical datasets (downloaded locally, never committed)
+ptb-xl-*/
+mimic-iv*/
+mimic-iii-clinical-database-1.4/
+ppg+dalia/
+MHEALTHDATASET/
+mit-bih-arrhythmia-database-1.0.0.zip
+preprocessing/
+
+# Third-party external repo clone & generated local data archives
+HESplitNet/
+data/
